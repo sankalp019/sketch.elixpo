@@ -9,11 +9,14 @@ import { useTranslation } from '@/hooks/useTranslation'
 import useUIStore from '@/store/useUIStore'
 import { getStrokeSwatches, getThemeInk } from '@elixpo/lixsketch/src/utils/themeColors.js'
 
-function ColorGrid({ colors, selected, onSelect }) {
+function ColorGrid({ colors, selected, onSelect, label = 'Colour' }) {
   return (
     <div className="grid grid-cols-4 gap-1.5">
       {colors.map((c) => (
-        <button key={c} onClick={() => onSelect(c)}
+        <button key={c} onClick={() =
+            type="button"
+            aria-label={`${label} ${c === 'transparent' ? 'transparent' : c}`}
+            aria-pressed={selected === c}> onSelect(c)}
           className={`w-7 h-7 rounded-md border-[1.5px] transition-all duration-100 ${selected === c ? 'border-accent scale-110' : 'border-border-light hover:border-text-dim'}`}
           style={{ backgroundColor: c }}
         />
@@ -76,7 +79,7 @@ export default function ArrowSidebar() {
         preview={<span className="w-4 h-4 rounded-md border border-border-light" style={{ backgroundColor: displayedStrokeColor }} />}
       >
         <p className="text-xs text-text-secondary uppercase tracking-wider mb-2">{t('sidebar.sectionHeader.stroke')}</p>
-        <ColorGrid colors={getStrokeSwatches(resolvedTheme)} selected={displayedStrokeColor} onSelect={updateStroke} />
+        <ColorGrid colors={getStrokeSwatches(resolvedTheme)} selected={displayedStrokeColor} onSelect={updateStroke} label="Stroke colour" />
       </ToolbarButton>
 
       <Divider />
@@ -85,10 +88,13 @@ export default function ArrowSidebar() {
         <p className="text-xs text-text-secondary uppercase tracking-wider mb-2">{t('sidebar.sectionHeader.width')}</p>
         <div className="flex items-center gap-1">
           {[1, 2, 4, 7].map((w) => (
-            <button key={w} onClick={() => updateThickness(w)}
+            <button key={w} onClick={() =
+              type="button"
+              aria-label={`Stroke width ${w}px`}
+              aria-pressed={thickness === w}> updateThickness(w)}
               className={`w-9 h-8 flex items-center justify-center rounded-lg transition-all duration-100 ${thickness === w ? 'bg-accent/15 text-accent' : 'text-text-secondary hover:bg-surface-hover'}`}
             >
-              <div className="w-5 rounded-full bg-current" style={{ height: Math.max(1, w) }} />
+              <div aria-hidden="true" className="w-5 rounded-full bg-current" style={{ height: Math.max(1, w) }} />
             </button>
           ))}
         </div>
@@ -100,10 +106,13 @@ export default function ArrowSidebar() {
         <p className="text-xs text-text-secondary uppercase tracking-wider mb-2">{t('sidebar.style')}</p>
         <div className="flex items-center gap-1">
           {[{ v: 'solid', d: '' }, { v: 'dashed', d: '6 4' }, { v: 'dotted', d: '2 3' }].map((s) => (
-            <button key={s.v} onClick={() => updateOutline(s.v)}
+            <button key={s.v} onClick={() =
+              type="button"
+              aria-label={`Stroke style ${s.v}`}
+              aria-pressed={outlineStyle === s.v}> updateOutline(s.v)}
               className={`w-11 h-8 flex items-center justify-center rounded-lg transition-all duration-100 ${outlineStyle === s.v ? 'bg-accent/15' : 'hover:bg-surface-hover'}`}
             >
-              <svg width="28" height="4" viewBox="0 0 28 4"><line x1="0" y1="2" x2="28" y2="2" stroke="currentColor" strokeWidth="2" strokeDasharray={s.d} strokeLinecap="round" /></svg>
+              <svg aria-hidden="true" width="28" height="4" viewBox="0 0 28 4"><line x1="0" y1="2" x2="28" y2="2" stroke="currentColor" strokeWidth="2" strokeDasharray={s.d} strokeLinecap="round" /></svg>
             </button>
           ))}
         </div>
@@ -120,10 +129,13 @@ export default function ArrowSidebar() {
             { v: 'curved', i: 'bxs-analyse', l: 'Curved' },
             { v: 'elbow', i: 'bxs-network-chart', l: 'Elbow' },
           ].map((a) => (
-            <button key={a.v} onClick={() => updateType(a.v)}
+            <button key={a.v} onClick={() =
+              type="button"
+              aria-label={`Arrow type ${a.l}`}
+              aria-pressed={arrowType === a.v}> updateType(a.v)}
               className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs transition-all duration-100 ${arrowType === a.v ? 'bg-accent text-white' : 'text-text-secondary hover:bg-surface-hover'}`}
             >
-              <i className={`bx ${a.i} text-sm`} /> {a.l}
+              <i aria-hidden="true" className={`bx ${a.i} text-sm`} /> {a.l}
             </button>
           ))}
           {arrowType === 'curved' && (
@@ -132,7 +144,10 @@ export default function ArrowSidebar() {
               <p className="text-[9px] text-text-dim uppercase tracking-wider mb-1">Curvature</p>
               <div className="flex items-center gap-1">
                 {[{ v: 8, l: 'Lo' }, { v: 20, l: 'Md' }, { v: 40, l: 'Hi' }].map((c) => (
-                  <button key={c.v} onClick={() => updateCurvature(c.v)}
+                  <button key={c.v} onClick={() =
+              type="button"
+              aria-label={`Curvature ${c.v}`}
+              aria-pressed={curvature === c.v}> updateCurvature(c.v)}
                     className={`flex-1 py-1 rounded-md text-xs text-center transition-all duration-100 ${curvature === c.v ? 'bg-accent/15 text-accent' : 'text-text-secondary hover:bg-surface-hover'}`}
                   >{c.l}</button>
                 ))}

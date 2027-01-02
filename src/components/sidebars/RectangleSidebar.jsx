@@ -16,7 +16,7 @@ const FILLS = [
   { value: 'transparent', label: 'sidebar.fill.none' },
 ]
 
-function ColorGrid({ colors, selected, onSelect }) {
+function ColorGrid({ colors, selected, onSelect, label = 'Colour' }) {
   return (
     <div className="grid grid-cols-4 gap-1.5">
       {colors.map((c) => {
@@ -24,14 +24,17 @@ function ColorGrid({ colors, selected, onSelect }) {
         return (
           <button
             key={c}
-            onClick={() => onSelect(c)}
+            onClick={() =
+            type="button"
+            aria-label={`${label} ${c === 'transparent' ? 'transparent' : c}`}
+            aria-pressed={selected === c}> onSelect(c)}
             className={`w-7 h-7 rounded-md border-[1.5px] transition-all duration-100 ${
               selected === c ? 'border-accent scale-110' : 'border-border-light hover:border-text-dim'
             }`}
             style={!isTrans ? { backgroundColor: c } : undefined}
           >
             {isTrans && (
-              <svg className="w-full h-full text-text-dim" viewBox="0 0 20 20">
+              <svg aria-hidden="true" className="w-full h-full text-text-dim" viewBox="0 0 20 20">
                 <line x1="4" y1="16" x2="16" y2="4" stroke="currentColor" strokeWidth="2" />
               </svg>
             )}
@@ -76,7 +79,7 @@ export default function RectangleSidebar() {
         preview={<span className="w-4 h-4 rounded-md border border-border-light" style={{ backgroundColor: displayedStrokeColor }} />}
       >
         <p className="text-xs text-text-muted uppercase tracking-wider mb-2">{t('sidebar.sectionHeader.stroke')}</p>
-        <ColorGrid colors={getStrokeSwatches(resolvedTheme)} selected={displayedStrokeColor} onSelect={updateStroke} />
+        <ColorGrid colors={getStrokeSwatches(resolvedTheme)} selected={displayedStrokeColor} onSelect={updateStroke} label="Stroke colour" />
       </ToolbarButton>
 
       <Divider />
@@ -87,13 +90,13 @@ export default function RectangleSidebar() {
         preview={
           <span className="w-4 h-4 rounded-md border border-border-light" style={{ backgroundColor: bgColor === 'transparent' ? 'transparent' : bgColor }}>
             {bgColor === 'transparent' && (
-              <svg className="w-full h-full text-text-dim" viewBox="0 0 16 16"><line x1="2" y1="14" x2="14" y2="2" stroke="currentColor" strokeWidth="1.5" /></svg>
+              <svg aria-hidden="true" className="w-full h-full text-text-dim" viewBox="0 0 16 16"><line x1="2" y1="14" x2="14" y2="2" stroke="currentColor" strokeWidth="1.5" /></svg>
             )}
           </span>
         }
       >
         <p className="text-xs text-text-muted uppercase tracking-wider mb-2">{t('sidebar.sectionHeader.background')}</p>
-        <ColorGrid colors={BACKGROUND_SWATCHES} selected={bgColor} onSelect={updateBg} />
+        <ColorGrid colors={BACKGROUND_SWATCHES} selected={bgColor} onSelect={updateBg} label="Fill colour" />
       </ToolbarButton>
 
       <Divider />
@@ -105,12 +108,15 @@ export default function RectangleSidebar() {
           {[1, 2, 4, 7].map((w) => (
             <button
               key={w}
-              onClick={() => updateThickness(w)}
+              onClick={() =
+              type="button"
+              aria-label={`Stroke width ${w}px`}
+              aria-pressed={thickness === w}> updateThickness(w)}
               className={`w-9 h-8 flex items-center justify-center rounded-lg transition-all duration-100 ${
                 thickness === w ? 'bg-accent/15 text-accent' : 'text-text-muted hover:bg-surface-hover'
               }`}
             >
-              <div className="w-5 rounded-full bg-current" style={{ height: Math.max(1, w) }} />
+              <div aria-hidden="true" className="w-5 rounded-full bg-current" style={{ height: Math.max(1, w) }} />
             </button>
           ))}
         </div>
@@ -129,12 +135,15 @@ export default function RectangleSidebar() {
           ].map((s) => (
             <button
               key={s.v}
-              onClick={() => updateStyle(s.v)}
+              onClick={() =
+              type="button"
+              aria-label={`Stroke style ${s.v}`}
+              aria-pressed={lineStyle === s.v}> updateStyle(s.v)}
               className={`w-11 h-8 flex items-center justify-center rounded-lg transition-all duration-100 ${
                 lineStyle === s.v ? 'bg-accent/15' : 'hover:bg-surface-hover'
               }`}
             >
-              <svg width="28" height="4" viewBox="0 0 28 4">
+              <svg aria-hidden="true" width="28" height="4" viewBox="0 0 28 4">
                 <line x1="0" y1="2" x2="28" y2="2" stroke="currentColor" strokeWidth="2" strokeDasharray={s.d} strokeLinecap="round" />
               </svg>
             </button>
@@ -151,12 +160,15 @@ export default function RectangleSidebar() {
           {FILLS.map((f) => (
             <button
               key={f.value}
-              onClick={() => updateFill(f.value)}
+              onClick={() =
+              type="button"
+              aria-label={`Fill style ${t(f.label)}`}
+              aria-pressed={fillStyle === f.value}> updateFill(f.value)}
               className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs transition-all duration-100 ${
                 fillStyle === f.value ? 'bg-accent text-white' : 'text-text-secondary hover:bg-surface-hover'
               }`}
             >
-              <span className="w-1.5 h-1.5 rounded-full bg-current" />
+              <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-current" />
               {t(f.label)}
             </button>
           ))}

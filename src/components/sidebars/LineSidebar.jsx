@@ -16,11 +16,7 @@ function ColorGrid({ colors, selected, onSelect, label = 'Colour' }) {
         <button key={c} onClick={() => onSelect(c)}
           className={`w-7 h-7 rounded-md border-[1.5px] transition-all duration-100 ${selected === c ? 'border-accent scale-110' : 'border-border-light hover:border-text-dim'}`}
           style={{ backgroundColor: c }}
-        /
-            type="button"
-            aria-label={`${label} ${c === 'transparent' ? 'transparent' : c}`}
-            aria-pressed={selected === c}
-          >
+         type="button" aria-label={`${label} ${c === 'transparent' ? 'transparent' : c}`} aria-pressed={selected === c} />
       ))}
     </div>
   )
@@ -65,11 +61,7 @@ export default function LineSidebar() {
           {[1, 2, 4, 7].map((w) => (
             <button key={w} onClick={() => updateThickness(w)}
               className={`w-9 h-8 flex items-center justify-center rounded-lg transition-all duration-100 ${thickness === w ? 'bg-accent/15 text-accent' : 'text-text-muted hover:bg-surface-hover'}`}
-            
-            type="button"
-            aria-label={`Stroke style ${s.v}`}
-            aria-pressed={lineStyle === s.v}
-          >
+             type="button" aria-label={`Stroke width ${w}px`} aria-pressed={thickness === w}>
               <div aria-hidden="true" className="w-5 rounded-full bg-current" style={{ height: Math.max(1, w) }} />
             </button>
           ))}
@@ -84,11 +76,7 @@ export default function LineSidebar() {
           {[{ v: 'solid', d: '' }, { v: 'dashed', d: '6 4' }, { v: 'dotted', d: '2 3' }].map((s) => (
             <button key={s.v} onClick={() => updateStyle(s.v)}
               className={`w-11 h-8 flex items-center justify-center rounded-lg transition-all duration-100 ${lineStyle === s.v ? 'bg-accent/15' : 'hover:bg-surface-hover'}`}
-            
-            type="button"
-            aria-label={`Sloppiness ${s.v}`}
-            aria-pressed={sloppiness === s.v}
-          >
+             type="button" aria-label={`Stroke style ${s.v}`} aria-pressed={lineStyle === s.v}>
               <svg aria-hidden="true" width="28" height="4" viewBox="0 0 28 4"><line x1="0" y1="2" x2="28" y2="2" stroke="currentColor" strokeWidth="2" strokeDasharray={s.d} strokeLinecap="round" /></svg>
             </button>
           ))}
@@ -103,11 +91,7 @@ export default function LineSidebar() {
           {[{ v: 0, l: '0' }, { v: 2, l: '2' }, { v: 4, l: '4' }].map((s) => (
             <button key={s.v} onClick={() => updateSloppiness(s.v)}
               className={`w-8 h-8 flex items-center justify-center rounded-lg text-xs transition-all duration-100 ${sloppiness === s.v ? 'bg-accent/15 text-accent' : 'text-text-muted hover:bg-surface-hover'}`}
-            
-            type="button"
-            aria-label={`Edge ${e.l}`}
-            aria-pressed={edge === e.v}
-          >{s.l}</button>
+             type="button" aria-label={`Sloppiness ${s.v}`} aria-pressed={sloppiness === s.v}>{s.l}</button>
           ))}
         </div>
       </ToolbarButton>
@@ -120,9 +104,7 @@ export default function LineSidebar() {
           {[{ v: 'smooth', i: 'bxs-droplet', l: 'Smooth' }, { v: 'rough', i: 'bxs-bolt', l: 'Rough' }].map((e) => (
             <button key={e.v} onClick={() => updateEdge(e.v)}
               className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs transition-all duration-100 ${edge === e.v ? 'bg-accent-blue text-white' : 'text-text-secondary hover:bg-surface-hover'}`}
-            
-            type="button"
-          >
+             type="button" aria-label={`Edge ${e.l}`} aria-pressed={edge === e.v}>
               <i aria-hidden="true" className={`bx ${e.i} text-sm`} /> {e.l}
             </button>
           ))}

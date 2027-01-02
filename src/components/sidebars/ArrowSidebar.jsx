@@ -15,8 +15,7 @@ function ColorGrid({ colors, selected, onSelect, label = 'Colour' }) {
       {colors.map((c) => (
         <button key={c} onClick={() =
             type="button"
-            aria-label={`${label} ${c === 'transparent' ? 'transparent' : c}`}
-            aria-pressed={selected === c}> onSelect(c)}
+          > onSelect(c)}
           className={`w-7 h-7 rounded-md border-[1.5px] transition-all duration-100 ${selected === c ? 'border-accent scale-110' : 'border-border-light hover:border-text-dim'}`}
           style={{ backgroundColor: c }}
         />
@@ -89,9 +88,10 @@ export default function ArrowSidebar() {
         <div className="flex items-center gap-1">
           {[1, 2, 4, 7].map((w) => (
             <button key={w} onClick={() =
-              type="button"
-              aria-label={`Stroke width ${w}px`}
-              aria-pressed={thickness === w}> updateThickness(w)}
+            type="button"
+            aria-label={`Stroke width ${w}px`}
+            aria-pressed={thickness === w}
+          > updateThickness(w)}
               className={`w-9 h-8 flex items-center justify-center rounded-lg transition-all duration-100 ${thickness === w ? 'bg-accent/15 text-accent' : 'text-text-secondary hover:bg-surface-hover'}`}
             >
               <div aria-hidden="true" className="w-5 rounded-full bg-current" style={{ height: Math.max(1, w) }} />
@@ -107,9 +107,10 @@ export default function ArrowSidebar() {
         <div className="flex items-center gap-1">
           {[{ v: 'solid', d: '' }, { v: 'dashed', d: '6 4' }, { v: 'dotted', d: '2 3' }].map((s) => (
             <button key={s.v} onClick={() =
-              type="button"
-              aria-label={`Stroke style ${s.v}`}
-              aria-pressed={outlineStyle === s.v}> updateOutline(s.v)}
+            type="button"
+            aria-label={`Stroke style ${s.v}`}
+            aria-pressed={outlineStyle === s.v}
+          > updateOutline(s.v)}
               className={`w-11 h-8 flex items-center justify-center rounded-lg transition-all duration-100 ${outlineStyle === s.v ? 'bg-accent/15' : 'hover:bg-surface-hover'}`}
             >
               <svg aria-hidden="true" width="28" height="4" viewBox="0 0 28 4"><line x1="0" y1="2" x2="28" y2="2" stroke="currentColor" strokeWidth="2" strokeDasharray={s.d} strokeLinecap="round" /></svg>
@@ -130,9 +131,10 @@ export default function ArrowSidebar() {
             { v: 'elbow', i: 'bxs-network-chart', l: 'Elbow' },
           ].map((a) => (
             <button key={a.v} onClick={() =
-              type="button"
-              aria-label={`Arrow type ${a.l}`}
-              aria-pressed={arrowType === a.v}> updateType(a.v)}
+            type="button"
+            aria-label={`Arrow type ${a.l}`}
+            aria-pressed={arrowType === a.v}
+          > updateType(a.v)}
               className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs transition-all duration-100 ${arrowType === a.v ? 'bg-accent text-white' : 'text-text-secondary hover:bg-surface-hover'}`}
             >
               <i aria-hidden="true" className={`bx ${a.i} text-sm`} /> {a.l}
@@ -145,9 +147,10 @@ export default function ArrowSidebar() {
               <div className="flex items-center gap-1">
                 {[{ v: 8, l: 'Lo' }, { v: 20, l: 'Md' }, { v: 40, l: 'Hi' }].map((c) => (
                   <button key={c.v} onClick={() =
-              type="button"
-              aria-label={`Curvature ${c.v}`}
-              aria-pressed={curvature === c.v}> updateCurvature(c.v)}
+            type="button"
+            aria-label={`Curvature ${c.v}`}
+            aria-pressed={curvature === c.v}
+          > updateCurvature(c.v)}
                     className={`flex-1 py-1 rounded-md text-xs text-center transition-all duration-100 ${curvature === c.v ? 'bg-accent/15 text-accent' : 'text-text-secondary hover:bg-surface-hover'}`}
                   >{c.l}</button>
                 ))}

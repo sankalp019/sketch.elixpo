@@ -3,6 +3,7 @@
 // Supports single and multi-selection copy/paste
 // Pastes at mouse pointer position with offset to prevent stacking
 
+import { parseSafeSvgFragment, sanitizeSvgTree } from './SafeMarkup.js';
 import { beginUndoBatch, endUndoBatch, pushCreateAction } from './UndoRedo.js';
 import { Rectangle } from '../shapes/Rectangle.js';
 import { Circle } from '../shapes/Circle.js';
@@ -11,6 +12,7 @@ import { Arrow } from '../shapes/Arrow.js';
 import { FreehandStroke } from '../shapes/FreehandStroke.js';
 import { Frame } from '../shapes/Frame.js';
 import { TextShape } from '../shapes/TextShape.js';
+import { writeGroupPlacement } from '../shapes/groupPlacement.js';
 import { CodeShape } from '../shapes/CodeShape.js';
 import { ImageShape } from '../shapes/ImageShape.js';
 import { isAllowedImage, isAllowedImageDataUrl } from '../utils/allowedImageTypes.js';
@@ -19,7 +21,7 @@ import { IconShape } from '../shapes/IconShape.js';
 import { applyContainerLabel, serializeContainerLabel } from './ShapeLabelState.js';
 import { applySerializedAppearance, serializeAppearance } from './ShapeAppearance.js';
 import { readArrowheads, readLineArrowheads, serializeLineArrowheads } from './ArrowHeads.js';
-import { setArrowBinding } from './SceneSerializer.js';
+import { setArrowBinding, shapeOptions } from './SceneSerializer.js';
 
 // Clipboard storage
 let clipboard = null; // { shapes: [...clonedData], centerX, centerY }
@@ -35,9 +37,14 @@ function getSVGElement() {
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
 
 function parseSVGGroup(markup) {
-    const container = document.createElementNS(SVG_NAMESPACE, 'svg');
-    container.innerHTML = markup;
-    return container.firstElementChild;
+    // Clipboard data can come from another site. Parse it in an inert XML
+    // document and sanitize it; never via innerHTML on a live element,
+    // where an <img onerror> would fire during the parse.
+    const group = parseSafeSvgFragment(markup, 'g');
+    if (!group) return null;
+    const svgEl = getSVGElement();
+    const doc = svgEl?.ownerDocument || document;
+    return doc.importNode(group, true);
 }
 
 function getSVGCoordsFromMouse(e) {
@@ -99,7 +106,7 @@ export function serializeShape(shape, visited = new Set(), context = null) {
     const copyId = copyContext.idByShape.get(shape);
     if (copyId) data.copyId = copyId;
     // Opacity / edges ride along with every shape (defaults omitted).
-    return { ...data, ...serializeAppearance(shape) };
+    return { ...data, groupId: shape.groupId || null, ...serializeAppearance(shape) };
 }
 
 function serializeShapeGeometry(shape, visited, context) {
@@ -115,7 +122,7 @@ function serializeShapeGeometry(shape, visited, context) {
                 height: shape.height,
                 ...serializeContainerLabel(shape),
                 rotation: shape.rotation,
-                options: cloneOptions(shape.options)
+                options: shapeOptions(shape)
             };
 
         case 'circle':
@@ -127,7 +134,7 @@ function serializeShapeGeometry(shape, visited, context) {
                 ry: shape.ry,
                 ...serializeContainerLabel(shape),
                 rotation: shape.rotation,
-                options: cloneOptions(shape.options)
+                options: shapeOptions(shape)
             };
 
         case 'line':
@@ -137,7 +144,7 @@ function serializeShapeGeometry(shape, visited, context) {
                 endPoint: { x: shape.endPoint.x, y: shape.endPoint.y },
                 controlPoint: shape.controlPoint ? { x: shape.controlPoint.x, y: shape.controlPoint.y } : null,
                 isCurved: shape.isCurved || false,
-                options: cloneOptions(shape.options),
+                options: shapeOptions(shape),
                 ...serializeLineArrowheads(shape),
             };
 
@@ -148,7 +155,7 @@ function serializeShapeGeometry(shape, visited, context) {
                 endPoint: { x: shape.endPoint.x, y: shape.endPoint.y },
                 controlPoint1: shape.controlPoint1 ? { x: shape.controlPoint1.x, y: shape.controlPoint1.y } : null,
                 controlPoint2: shape.controlPoint2 ? { x: shape.controlPoint2.x, y: shape.controlPoint2.y } : null,
-                options: cloneOptions(shape.options),
+                options: shapeOptions(shape),
                 arrowOutlineStyle: shape.arrowOutlineStyle,
                 startArrowhead: shape.startArrowhead || 'none',
                 endArrowhead: shape.endArrowhead || 'arrow',
@@ -181,6 +188,8 @@ function serializeShapeGeometry(shape, visited, context) {
                 frameName: shape.frameName,
                 frameType: shape._frameType || null,
                 webEmbedURL: shape._webEmbedURL || null,
+                imageURL: shape._frameImageURL || null,
+                imageFit: shape._frameImageFit || 'cover',
                 diagramType: shape._diagramType || null,
                 fillStyle: shape.fillStyle,
                 fillColor: shape.fillColor,
@@ -417,6 +426,7 @@ function createShapeGeometryFromData(data, offsetX, offsetY) {
             );
             newFrame.rotation = data.rotation;
             if (data.diagramType) newFrame._diagramType = data.diagramType;
+            if (data.imageURL) newFrame.setImageFromURL(data.imageURL, data.imageFit);
             return newFrame;
         }
 
@@ -434,21 +444,10 @@ function createShapeGeometryFromData(data, offsetX, offsetY) {
             // Update position
             const newX = data.x + offsetX;
             const newY = data.y + offsetY;
-            const rotation = data.rotation || 0;
-            if (textChild && rotation) {
-                try {
-                    const bbox = { x: 0, y: 0, width: 100, height: 30 }; // approximate until appended
-                    clonedGroup.setAttribute('transform', `translate(${newX}, ${newY}) rotate(${rotation}, ${bbox.width / 2}, ${bbox.height / 2})`);
-                } catch (e) {
-                    clonedGroup.setAttribute('transform', `translate(${newX}, ${newY})`);
-                }
-            } else {
-                clonedGroup.setAttribute('transform', `translate(${newX}, ${newY})`);
-            }
-            clonedGroup.setAttribute('data-x', newX);
-            clonedGroup.setAttribute('data-y', newY);
 
+            // Appended first: the rotation pivot needs the rendered bounds.
             svgEl.appendChild(clonedGroup);
+            writeGroupPlacement(clonedGroup, { x: newX, y: newY, rotation: data.rotation || 0 });
 
             const textShape = new TextShape(clonedGroup);
             return textShape;
@@ -465,16 +464,9 @@ function createShapeGeometryFromData(data, offsetX, offsetY) {
 
             const newX = data.x + offsetX;
             const newY = data.y + offsetY;
-            const rotation = data.rotation || 0;
-            if (rotation) {
-                clonedGroup.setAttribute('transform', `translate(${newX}, ${newY}) rotate(${rotation}, 0, 0)`);
-            } else {
-                clonedGroup.setAttribute('transform', `translate(${newX}, ${newY})`);
-            }
-            clonedGroup.setAttribute('data-x', newX);
-            clonedGroup.setAttribute('data-y', newY);
 
             svgEl.appendChild(clonedGroup);
+            writeGroupPlacement(clonedGroup, { x: newX, y: newY, rotation: data.rotation || 0 });
 
             const codeShape = new CodeShape(clonedGroup);
             return codeShape;
@@ -526,7 +518,7 @@ function createShapeGeometryFromData(data, offsetX, offsetY) {
                 'image/svg+xml'
             );
             const parsedGroup = parsed.querySelector('g');
-            if (!parsedGroup || parsed.querySelector('parsererror')) return null;
+            if (!parsedGroup || parsed.querySelector('parsererror') || !sanitizeSvgTree(parsedGroup)) return null;
             const clonedEl = svgEl.ownerDocument.importNode(parsedGroup, true);
 
             const newX = data.x + offsetX;
@@ -608,6 +600,42 @@ function copySelected() {
     return true;
 }
 
+/** Shapes a cut removes: a frame is copied with its contents, so they go too. */
+function getCutTargets(roots) {
+    const targets = new Set();
+    const add = (shape) => {
+        if (!shape || targets.has(shape)) return;
+        targets.add(shape);
+        // Deleting a diagram frame already removes what is inside it.
+        if (shape.shapeName === 'frame' && !shape._diagramType) (shape.containedShapes || []).forEach(add);
+    };
+    roots.forEach(add);
+    return [...targets];
+}
+
+/**
+ * Copy the selection, then delete it. Nothing is deleted unless all of it
+ * reached the clipboard. Returns whether the selection was copied.
+ */
+function cutSelected() {
+    const roots = getCopyRoots(getSelectedShapesForCopy());
+    const data = collectSelectionData();
+    if (!data || data.shapes.length !== roots.length) return false;
+    clipboard = data;
+    pasteCount = 0;
+
+    const targets = getCutTargets(roots);
+    const remove = () => {
+        window.multiSelection.clearSelection();
+        targets.forEach(shape => window.multiSelection.selectedShapes.add(shape));
+        // No "reset canvas" prompt when cutting everything: it can be pasted back.
+        window.deleteSelectedShapes({ confirmReset: false });
+    };
+    // Shapes linked to a document block ask for confirmation first.
+    if (!window.__requestLinkedShapeDeletion?.(targets, remove)) remove();
+    return true;
+}
+
 // ============================================================
 // PASTE: Create new shapes from clipboard at mouse position
 // ============================================================
@@ -662,12 +690,23 @@ function placeShapeData(shapeDataList, groupOffsetX, groupOffsetY, undoLabel) {
 
     const pastedShapes = [];
     const createdByCopyId = new Map();
+    const groupIdMap = new Map();
     const pendingBindings = [];
     const undoBatch = beginUndoBatch();
 
     const pasteShapeTree = (data, parentFrame = null) => {
         const newShape = createShapeFromData(data, groupOffsetX, groupOffsetY);
         if (!newShape) return null;
+        if (data.groupId) {
+            let newGroupId = groupIdMap.get(data.groupId);
+
+            if (!newGroupId) {
+                newGroupId = `g-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+                groupIdMap.set(data.groupId, newGroupId);
+            }
+
+            newShape.groupId = newGroupId;
+        }
         if (data.copyId) createdByCopyId.set(data.copyId, newShape);
         if (data.type === 'arrow' && (data.startBinding || data.endBinding)) {
             pendingBindings.push({
@@ -869,8 +908,9 @@ function initCopyPaste() {
 
     // Expose for context menu
     window.copySelected = copySelected;
+    window.cutSelected = cutSelected;
     window.pasteClipboard = pasteClipboard;
     window.duplicateSelected = duplicateSelected;
 }
 
-export { initCopyPaste, copySelected, pasteClipboard, duplicateSelected, collectSelectionData, placeShapeData };
+export { initCopyPaste, copySelected, cutSelected, pasteClipboard, duplicateSelected, collectSelectionData, placeShapeData };

@@ -4,14 +4,15 @@ import { getThemeForeground as getThemeStroke } from '../utils/themeColors.js';
 import {
     pushCreateAction,
     pushDeleteAction,
-    pushDeleteActionWithAttachments,
     pushTransformAction,
     pushOptionsChangeAction,
     pushFrameAttachmentAction,
+    beginUndoBatch,
+    endUndoBatch,
     setTextReferences,
     updateSelectedElement
 } from '../core/UndoRedo.js';
-import { cleanupAttachments, updateAttachedArrows } from './arrowTool.js';
+import { updateAttachedArrows } from './arrowTool.js';
 import { registerRotationAnchor } from '../core/ScreenSpaceControls.js';
 
 
@@ -26,7 +27,8 @@ import {
     extractTextFromCodeElement,
     setCodeLanguage,
     getCodeLanguage,
-    getSelectedCodeBlock
+    getSelectedCodeBlock,
+    removeEmptyBlock
 } from './codeTool.js';
 
 let textSize = "20px";
@@ -380,29 +382,7 @@ function renderText(input, textElement, deleteIfEmpty = false) {
     }
 
     if (deleteIfEmpty && text.trim() === "") {
-        // Find the TextShape wrapper
-        let textShape = null;
-        if (typeof shapes !== 'undefined' && Array.isArray(shapes)) {
-            textShape = shapes.find(shape => shape.shapeName === 'text' && shape.group === gElement);
-            if (textShape) {
-                const idx = shapes.indexOf(textShape);
-                if (idx !== -1) shapes.splice(idx, 1);
-            }
-        }
-
-        // Use enhanced delete action for text with arrow attachments
-        pushDeleteActionWithAttachments({
-            type: 'text',
-            element: textShape || gElement,
-            shapeName: 'text'
-        });
-
-        // Clean up any arrow attachments before deleting
-        if (typeof cleanupAttachments === 'function') {
-            cleanupAttachments(gElement);
-        }
-
-        svg.removeChild(gElement);
+        removeEmptyBlock(gElement, textElement);
         if (selectedElement === gElement) {
             selectedElement = null;
             removeSelectionFeedback();
@@ -1064,6 +1044,8 @@ const handleMouseUp = (event) => {
             const stateChanged = initialX !== finalTranslateX || initialY !== finalTranslateY;
             const frameChanged = oldPosWithFrame.parentFrame !== newPosWithFrame.parentFrame;
 
+            // The move and the frame change are one undo step
+            const undoBatch = beginUndoBatch();
             if (stateChanged || frameChanged) {
                 pushTransformAction(
                     {
@@ -1102,6 +1084,7 @@ const handleMouseUp = (event) => {
                     draggedShapeInitialFrameText.restoreToFrame(textShape);
                 }
             }
+            endUndoBatch(undoBatch, 'move-between-frames');
 
             selectedElement.setAttribute("data-x", finalTranslateX);
             selectedElement.setAttribute("data-y", finalTranslateY);

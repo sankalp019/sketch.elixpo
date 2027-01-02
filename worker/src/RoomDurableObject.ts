@@ -66,6 +66,8 @@ interface RoomState {
   inviteVersion?: number;
   adminToken?: string;
   access?: Record<string, RoomRole>;
+  /** Role given to invited people the admin has not set a role for. */
+  defaultRole?: RoomRole;
 }
 
 interface AuthSession {
@@ -80,6 +82,8 @@ export class RoomDurableObject {
   private sessions: Map<WebSocket, UserInfo> = new Map();
   private serverSeq = 0;
   private roomState: RoomState | null = null;
+  /** requester connectionId -> connectionId of the editor asked to answer it. */
+  private pendingSyncs: Map<string, string> = new Map();
   private lastActivityAt = Date.now();
   private availableColors: string[] = [...CURSOR_COLORS];
   private lastPresenceAt: Map<string, number> = new Map();
@@ -177,9 +181,11 @@ export class RoomDurableObject {
       return rejectSocket('INVALID_SESSION');
     }
 
+    // Signed-out people never choose their own ID: it is derived from a
+    // per-browser key, so nobody can take another guest's ID (and role)
+    // and the same browser keeps its ID across reconnects.
     const userId = authSession?.userId
-      || url.searchParams.get('userId')
-      || `guest-${crypto.randomUUID().slice(0, 8)}`;
+      || await guestIdFromKey(url.searchParams.get('guestKey'));
     const connectionId = url.searchParams.get('clientId') || crypto.randomUUID();
     const suppliedInviteToken = url.searchParams.get('invite') || '';
     const suppliedAdminToken = url.searchParams.get('adminToken') || '';
@@ -192,11 +198,35 @@ export class RoomDurableObject {
 
     // Get or initialize room
     const roomId = url.pathname.split('/room/')[1];
-    const roomCreated = await this.ensureRoomState(roomId, userId, authSession?.userId || null, clientIp, workspaceName);
 
-    // Check room status
+    // 1 room per user (guest or authenticated). Checked before any state is
+    // written, so a refused room can still be started later.
+    const isGuest = !authToken;
+    const limitKey = isGuest ? `ip-rooms:${clientIp}` : `user-rooms:${userId}`;
+    const existingState = this.roomState || await this.state.storage.get<RoomState>('roomState');
+    if (!existingState?.ownerId) {
+      const existingRoom = await this.env.KV.get(limitKey);
+      if (existingRoom && existingRoom !== roomId) {
+        return rejectSocket('ROOM_LIMIT_REACHED');
+      }
+    }
+
+    let roomCreated = await this.ensureRoomState(roomId, userId, authSession?.userId || null, clientIp, workspaceName);
+
+    // A workspace always maps to the same room, so its owner must be able to
+    // start a new session after the previous one expired. Nobody else can.
     if (this.roomState!.status !== 'active') {
-      return rejectSocket('ROOM_EXPIRED');
+      const isOwner = (!!authSession && authSession.userId === this.roomState!.ownerId)
+        || (!!suppliedAdminToken && suppliedAdminToken === this.roomState!.adminToken);
+      if (!isOwner) return rejectSocket('ROOM_EXPIRED');
+      // Checked before the reset, which would invalidate the caller's token.
+      const existingRoom = await this.env.KV.get(limitKey);
+      if (existingRoom && existingRoom !== roomId) return rejectSocket('ROOM_LIMIT_REACHED');
+      // Another tab of the owner may have restarted it during the await.
+      if (this.roomState!.status !== 'active') {
+        await this.restartRoom(roomId, authSession?.userId || null, clientIp, workspaceName);
+      }
+      roomCreated = true;
     }
 
     // The room owner's plan controls total room occupancy (owner included).
@@ -225,24 +255,8 @@ export class RoomDurableObject {
       return rejectSocket('ROOM_FULL', maxUsers);
     }
 
-    // 1 room per user (guest or authenticated)
-    const isGuest = !authToken;
     if (roomCreated) {
-      // First connection = room creation. Check if this user already has a room
-      const limitKey = isGuest ? `ip-rooms:${clientIp}` : `user-rooms:${userId}`;
-      const existingRoom = await this.env.KV.get(limitKey);
-      if (existingRoom && existingRoom !== roomId) {
-        // The room record is initialized before its ownership quota can be
-        // checked. Expire a rejected record so a retry cannot bypass the
-        // one-live-room rule through the already-created Durable Object.
-        this.roomState!.status = 'expired';
-        await this.persistRoomState();
-        try {
-          await this.env.DB.prepare(`UPDATE rooms SET status = 'expired' WHERE id = ?`).bind(roomId).run();
-        } catch {}
-        return rejectSocket('ROOM_LIMIT_REACHED');
-      }
-      // Reserve this slot
+      // First connection = room creation. Reserve this user's slot
       const ttlSeconds = parseInt(this.env.ROOM_TTL_HOURS || '3') * 3600;
       await this.env.KV.put(limitKey, roomId, { expirationTtl: ttlSeconds });
     }
@@ -266,7 +280,7 @@ export class RoomDurableObject {
       displayName: displayName || `User ${this.sessions.size + 1}`,
       avatar,
       color,
-      role: isAdmin ? 'editor' : (this.roomState!.access?.[userId] || 'editor'),
+      role: isAdmin ? 'editor' : (this.roomState!.access?.[userId] || this.roomState!.defaultRole || 'editor'),
       isAdmin,
       joinedAt: new Date().toISOString(),
       lastActivity: new Date().toISOString(),
@@ -288,6 +302,7 @@ export class RoomDurableObject {
       inviteToken: isAdmin ? this.roomState!.inviteToken : undefined,
       inviteVersion: this.roomState!.inviteVersion,
       sharingEnabled: this.roomState!.sharingEnabled,
+      defaultRole: this.roomState!.defaultRole || 'editor',
       maxUsers,
       expiresAt: this.roomState!.expiresAt,
       yourColor: color,
@@ -398,28 +413,40 @@ export class RoomDurableObject {
         });
         break;
 
-      case 'sync-request':
-        // Ask the first other connected client to provide a full sync
+      case 'sync-request': {
+        // Only an editor may supply the scene: a viewer's snapshot would
+        // overwrite the requester's view with content the viewer can't edit.
+        let responder: [WebSocket, UserInfo] | null = null;
         for (const [otherWs, otherUser] of this.sessions) {
-          if (otherWs !== ws) {
-            this.sendTo(otherWs, {
-              type: 'sync-needed',
-              requestedBy: user.connectionId,
-              lastServerSeq: msg.lastServerSeq || 0,
-            });
-            break;
-          }
+          if (otherWs === ws || otherUser.role !== 'editor') continue;
+          if (!responder || (otherUser.isAdmin && !responder[1].isAdmin)) responder = [otherWs, otherUser];
+        }
+        if (responder) {
+          this.pendingSyncs.set(user.connectionId, responder[1].connectionId);
+          this.sendTo(responder[0], {
+            type: 'sync-needed',
+            requestedBy: user.connectionId,
+            lastServerSeq: msg.lastServerSeq || 0,
+          });
         }
         break;
+      }
 
-      case 'sync-response':
+      case 'sync-response': {
         if (typeof msg.payload !== 'string' || msg.payload.length > MAX_OP_PAYLOAD) {
           this.sendTo(ws, { type: 'error', code: 'INVALID_OPERATION' });
           break;
         }
+        // Accept only the answer to a request this room sent to this editor.
+        const target = msg.targetConnectionId || msg.targetUserId;
+        if (user.role !== 'editor' || typeof target !== 'string' || this.pendingSyncs.get(target) !== user.connectionId) {
+          this.sendTo(ws, { type: 'error', code: 'NOT_AUTHORIZED' });
+          break;
+        }
+        this.pendingSyncs.delete(target);
         // Relay full sync to the requesting user
         for (const [otherWs, otherUser] of this.sessions) {
-          if (otherUser.connectionId === (msg.targetConnectionId || msg.targetUserId)) {
+          if (otherUser.connectionId === target) {
             // v2 responders send the seq their snapshot reflects; the
             // requester catches up from there through the log.
             const snapshotSeq = Number(msg.seq);
@@ -435,6 +462,7 @@ export class RoomDurableObject {
           }
         }
         break;
+      }
 
       case 'kick':
         if (!user.isAdmin) {
@@ -481,11 +509,13 @@ export class RoomDurableObject {
           this.sendTo(ws, { type: 'error', code: 'NOT_AUTHORIZED' });
           break;
         }
-        this.roomState!.sharingEnabled = msg.enabled !== false;
+        if (typeof msg.enabled === 'boolean') this.roomState!.sharingEnabled = msg.enabled;
+        if (msg.defaultRole === 'viewer' || msg.defaultRole === 'editor') this.roomState!.defaultRole = msg.defaultRole;
         await this.persistRoomState();
         this.broadcast(null, {
           type: 'room-settings',
           sharingEnabled: this.roomState!.sharingEnabled,
+          defaultRole: this.roomState!.defaultRole || 'editor',
           inviteVersion: this.roomState!.inviteVersion,
         });
         if (!this.roomState!.sharingEnabled) {
@@ -673,6 +703,32 @@ export class RoomDurableObject {
     return true;
   }
 
+  /** Begin a new session on an expired room: fresh expiry, tokens and op log. */
+  private async restartRoom(roomId: string, authenticatedUserId: string | null, ownerIp: string, workspaceName: string): Promise<void> {
+    const previous = this.roomState!;
+    const ownerId = authenticatedUserId || previous.ownerId!;
+    // An owner proven only by the admin token keeps the plan of the account.
+    const planOwnerId = authenticatedUserId || (previous.tier === 'guest' ? null : previous.ownerId);
+
+    const stale = this.logIndex.flatMap((entry) => (
+      Array.from({ length: entry.parts }, (_, i) => logKey(entry.seq, i))
+    ));
+    // Clients count their ops from 1 again; old counters would make the room
+    // drop the new ops as duplicates.
+    stale.push(...(await this.state.storage.list({ prefix: 'cseq:' })).keys());
+    this.clientSeqs.clear();
+    this.logIndex = [];
+    // serverSeq keeps counting so a leftover client can't mistake new ops for old.
+    this.logFloor = this.serverSeq;
+    this.lastActivityAt = Date.now();
+    await this.state.storage.put({ logIndex: this.logIndex, logFloor: this.logFloor });
+    for (let i = 0; i < stale.length; i += 128) {
+      await this.state.storage.delete(stale.slice(i, i + 128));
+    }
+
+    await this.initRoom(roomId, ownerId, planOwnerId, ownerIp, workspaceName);
+  }
+
   private async initRoom(roomId: string, ownerId: string, authenticatedOwnerId: string | null, ownerIp: string, workspaceName: string = 'Untitled'): Promise<void> {
     const ttlHours = parseInt(this.env.ROOM_TTL_HOURS || '3');
     const now = new Date();
@@ -690,6 +746,7 @@ export class RoomDurableObject {
       tier,
       maxUsers,
       sharingEnabled: true,
+      defaultRole: this.roomState?.defaultRole || 'editor',
       inviteToken: createCapability(),
       inviteVersion: 1,
       adminToken: createCapability(),
@@ -700,11 +757,14 @@ export class RoomDurableObject {
     // Persist to D1
     try {
       await this.env.DB.prepare(
-        `INSERT OR IGNORE INTO rooms (id, owner_user_id, owner_ip, workspace_name, created_at, expires_at, max_users, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'active')`
+        `INSERT INTO rooms (id, owner_user_id, owner_ip, workspace_name, created_at, expires_at, max_users, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
+         ON CONFLICT(id) DO UPDATE SET owner_user_id = excluded.owner_user_id, owner_ip = excluded.owner_ip,
+         workspace_name = excluded.workspace_name, created_at = excluded.created_at,
+         expires_at = excluded.expires_at, max_users = excluded.max_users, status = 'active', closed_at = NULL`
       ).bind(roomId, ownerId, ownerIp, workspaceName, now.toISOString(), expiresAt.toISOString(), maxUsers).run();
     } catch {
-      // Room may already exist from a previous session
+      // The room works without its D1 record.
     }
 
     // Persist to KV
@@ -742,6 +802,10 @@ export class RoomDurableObject {
     this.availableColors.push(user.color);
     this.sessions.delete(ws);
     this.lastPresenceAt.delete(user.connectionId);
+    this.pendingSyncs.delete(user.connectionId);
+    for (const [requester, responder] of this.pendingSyncs) {
+      if (responder === user.connectionId) this.pendingSyncs.delete(requester);
+    }
 
     // Broadcast leave
     if (announce) {
@@ -814,6 +878,19 @@ export class RoomDurableObject {
       ws.send(JSON.stringify(message));
     } catch {}
   }
+}
+
+/**
+ * Stable guest ID for a per-browser key. Without a usable key the guest gets
+ * a fresh random ID, which carries no stored role.
+ */
+async function guestIdFromKey(key: string | null): Promise<string> {
+  if (!key || key.length < 32 || key.length > 256) {
+    return `guest-${crypto.randomUUID()}`;
+  }
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`lixsketch-room-guest:${key}`));
+  const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  return `guest-${hex.slice(0, 24)}`;
 }
 
 function decodeParam(value: string): string {

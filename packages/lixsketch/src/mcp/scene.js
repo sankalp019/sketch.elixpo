@@ -165,6 +165,9 @@ export function applyScenePatch(sceneInput, operations, { expectedRevision, dryR
     } else if (operation.op === 'translate') {
       const ids = new Set(operation.shapeIDs || []), dx = finite(operation.dx), dy = finite(operation.dy);
       if (!ids.size) throw new Error('translate requires shapeIDs');
+      const existingIds = new Set(scene.shapes.map((shape) => shape.shapeID));
+      const missingId = [...ids].find((id) => !existingIds.has(id));
+      if (missingId !== undefined) throw new Error(`Shape "${missingId}" was not found`);
       scene.shapes = scene.shapes.map((shape) => ids.has(shape.shapeID) ? translateShape(shape, dx, dy) : shape);
       ids.forEach((id) => changedIds.add(id));
     } else if (operation.op === 'rename_canvas') {
@@ -204,7 +207,7 @@ function applyShapeChanges(shape, changes) {
   const rejected = Object.keys(changes).filter((key) => !allowed.includes(key));
   if (rejected.length) throw new Error(`Cannot update ${shape.type} fields: ${rejected.join(', ')}`);
   if (shape.type === 'text') {
-    const text = changes.text ?? shape.mcpText ?? extractText(shape.groupHTML);
+    const text = changes.text ?? shape.mcpText ?? extractMarkupText(shape.groupHTML, { preserveLines: true });
     const groupId = changes.groupId !== undefined ? changes.groupId : shape.groupId;
     const parentFrame = changes.parentFrame !== undefined ? changes.parentFrame : shape.parentFrame;
     return { ...shape, ...createTextShape({ x: changes.x ?? shape.x, y: changes.y ?? shape.y, rotation: changes.rotation ?? shape.rotation, text, fontSize: changes.fontSize ?? shape.mcpFontSize, color: changes.color ?? shape.mcpColor, fontFamily: changes.fontFamily ?? shape.mcpFontFamily }, shape.shapeID), groupId, parentFrame };

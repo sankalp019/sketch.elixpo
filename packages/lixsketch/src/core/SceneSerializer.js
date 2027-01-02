@@ -6,6 +6,7 @@
  * File extension: .lixsketch (actually JSON)
  */
 
+import { sanitizeSvgTree } from './SafeMarkup.js';
 import { Rectangle } from '../shapes/Rectangle.js';
 import { Circle } from '../shapes/Circle.js';
 import { Line } from '../shapes/Line.js';
@@ -167,13 +168,18 @@ const INSTANCE_OPTION_KEYS = {
 // (ShapeLabelState.js), which also keeps theme-default label colors unfrozen.
 const CONTAINER_LABEL_KEYS = new Set(['label', 'labelColor', 'labelFontSize']);
 
-function shapeOptions(shape) {
+export function shapeOptions(shape) {
     const options = cloneOptions(shape.options);
     const isContainer = shape.shapeName === 'rectangle' || shape.shapeName === 'circle';
     for (const key in INSTANCE_OPTION_KEYS) {
         if (isContainer && CONTAINER_LABEL_KEYS.has(key)) continue;
         const value = INSTANCE_OPTION_KEYS[key](shape);
-        if (value !== undefined) options[key] = clonePlain(value);
+        if (value !== undefined) {
+            options[key] = clonePlain(value);
+        } else if (shape[key] !== undefined) {
+            // Remove stale initial options when the instance property was cleared.
+            delete options[key];
+        }
     }
     return options;
 }
@@ -283,6 +289,10 @@ function serializeShape(shape) {
                 gridColor: shape.gridColor || 'rgba(255,255,255,0.06)',
                 frameType: shape._frameType || null,
                 webEmbedURL: shape._frameType === 'web-embed' ? shape._webEmbedURL : null,
+                // Background image; omitted when the frame has none.
+                ...(shape._frameImageURL
+                    ? { imageURL: shape._frameImageURL, imageFit: shape._frameImageFit || 'cover' }
+                    : {}),
                 options: cloneOptions(shape.options),
                 // Issue #24 bug #10: filter out null / undefined / shapeID-less
                 // children. A stale reference would serialize as `null` and the
@@ -370,16 +380,16 @@ function deserializeShape(data) {
     switch (data.type) {
         case 'rectangle': {
             const shape = new Rectangle(data.x, data.y, data.width, data.height, data.options || {});
-            applyContainerLabel(shape, data);
             if (data.rotation) shape.rotation = data.rotation;
+            applyContainerLabel(shape, data);
             if (data.shapeID) shape.shapeID = data.shapeID;
             return shape;
         }
 
         case 'circle': {
             const shape = new Circle(data.x, data.y, data.rx, data.ry, data.options || {});
-            applyContainerLabel(shape, data);
             if (data.rotation) shape.rotation = data.rotation;
+            applyContainerLabel(shape, data);
             if (data.shapeID) shape.shapeID = data.shapeID;
             return shape;
         }
@@ -387,7 +397,10 @@ function deserializeShape(data) {
         case 'line': {
             const shape = new Line(data.startPoint, data.endPoint, { ...(data.options || {}), ...readLineArrowheads(data) });
             if (data.controlPoint) shape.controlPoint = data.controlPoint;
-            if (data.isCurved) shape.isCurved = data.isCurved;
+            if (data.isCurved) {
+                shape.isCurved = data.isCurved;
+                shape.draw();
+            }
             if (data.shapeID) shape.shapeID = data.shapeID;
             return shape;
         }
@@ -409,7 +422,10 @@ function deserializeShape(data) {
 
         case 'freehandStroke': {
             const shape = new FreehandStroke(data.points, data.options || {});
-            if (data.rotation) shape.rotation = data.rotation;
+            if (data.rotation) {
+                shape.rotation = data.rotation;
+                shape.draw();
+            }
             if (data.shapeID) shape.shapeID = data.shapeID;
             return shape;
         }
@@ -425,6 +441,9 @@ function deserializeShape(data) {
             const shape = new Frame(data.x, data.y, data.width, data.height, frameOpts);
             if (data.rotation) shape.rotation = data.rotation;
             if (data.shapeID) shape.shapeID = data.shapeID;
+            if (data.imageURL && typeof data.imageURL === 'string') {
+                shape.setImageFromURL(data.imageURL, data.imageFit || 'cover');
+            }
             // Frames with an id are redrawn once in loadScene's
             // reconciliation pass after their children are attached;
             // drawing here too doubled the frame render cost on load.
@@ -437,7 +456,8 @@ function deserializeShape(data) {
             const parser = new DOMParser();
             const doc = parser.parseFromString(`<svg xmlns="${ns}">${data.groupHTML}</svg>`, 'image/svg+xml');
             const group = doc.querySelector('g');
-            if (!group) return null;
+            // Scrub before importing into the live page (GHSA-3j43-x4cx-96x4).
+            if (!group || !sanitizeSvgTree(group)) return null;
             const imported = svgEl.ownerDocument.importNode(group, true);
             svgEl.appendChild(imported);
             const shape = new TextShape(imported);
@@ -450,7 +470,8 @@ function deserializeShape(data) {
             const parser = new DOMParser();
             const doc = parser.parseFromString(`<svg xmlns="${ns}">${data.groupHTML}</svg>`, 'image/svg+xml');
             const group = doc.querySelector('g');
-            if (!group) return null;
+            // Scrub before importing into the live page (GHSA-3j43-x4cx-96x4).
+            if (!group || !sanitizeSvgTree(group)) return null;
             const imported = svgEl.ownerDocument.importNode(group, true);
             svgEl.appendChild(imported);
             const shape = new CodeShape(imported);
@@ -498,7 +519,8 @@ function deserializeShape(data) {
             // Wrap in <svg> so the parser treats the <g> as a valid child, not a document root
             const doc = parser.parseFromString(`<svg xmlns="${ns}">${data.elementHTML}</svg>`, 'image/svg+xml');
             const iconGroup = doc.querySelector('g');
-            if (!iconGroup) return null;
+            // Scrub before importing into the live page (GHSA-3j43-x4cx-96x4).
+            if (!iconGroup || !sanitizeSvgTree(iconGroup)) return null;
             const imported = svgEl.ownerDocument.importNode(iconGroup, true);
             svgEl.appendChild(imported);
             const shape = new IconShape(imported);
@@ -753,10 +775,11 @@ export function loadScene(sceneData, options = {}) {
         delete frame.isBeingMovedByFrame;
         delete frame.isDraggedOutTemporarily;
 
-        // Ensure the frame's own clipGroup is direct child of svg — sub-frames
-        // that didn't get re-parented yet are handled in the next loop.
-        if (frame.clipGroup && frame.clipGroup.parentNode !== svgEl) {
-            svgEl.appendChild(frame.clipGroup);
+        // Keep a nested frame's clipGroup beside its background in the
+        // enclosing frame, regardless of which frame is reconciled first.
+        const frameParent = frame.parentFrame?.clipGroup || svgEl;
+        if (frame.clipGroup && frame.clipGroup.parentNode !== frameParent) {
+            frameParent.appendChild(frame.clipGroup);
         }
 
         for (const child of frame.containedShapes || []) {
@@ -790,14 +813,31 @@ export function loadScene(sceneData, options = {}) {
         }
     }
 
+    // SVG paints siblings in DOM order. Match each layer to the restored
+    // shape-array order only after containment and frame redraws are complete.
+    // Reorder within the existing parent so clipped children stay in frames.
+    for (const shape of window.shapes) {
+        const el = shape.group || shape.element;
+        const parent = el?.parentNode;
+        if (!parent) continue;
+        parent.appendChild(el);
+        if (shape.shapeName === 'frame' && shape.clipGroup?.parentNode === parent) {
+            parent.appendChild(shape.clipGroup);
+        }
+    }
+
     // Restore viewport
     if (sceneData.viewport && svgEl && !options.preserveViewport) {
         const vb = sceneData.viewport;
         window.currentViewBox = { ...vb };
         svgEl.setAttribute('viewBox', `${vb.x} ${vb.y} ${vb.width} ${vb.height}`);
     }
-    if (sceneData.zoom && !options.preserveViewport) {
+    if (typeof sceneData.zoom === 'number' && Number.isFinite(sceneData.zoom) && sceneData.zoom > 0 && !options.preserveViewport) {
         window.currentZoom = sceneData.zoom;
+        if (window.zoomPercentSpan) {
+            window.zoomPercentSpan.innerText = `${Math.round(sceneData.zoom * 100)}%`;
+        }
+        window.__sketchStoreApi?.setZoom?.(sceneData.zoom);
     }
 
     console.log(`[SceneSerializer] Loaded ${window.shapes.length} shapes from "${sceneData.name}"`);
@@ -941,6 +981,8 @@ export async function openSceneFile(file) {
         if (!validation.valid) return { success: false, error: validation.error };
         resetSessionID(); // New session for loaded scene
         const result = loadScene(scene);
+        // The history belongs to the canvas that was just replaced.
+        if (result) clearUndoHistory();
         if (result && scene.settings && typeof window.__applyLixsketchSceneSettings === 'function') {
             try { window.__applyLixsketchSceneSettings(scene.settings); } catch (err) { console.warn('[SceneSerializer] settings apply failed:', err); }
         }
@@ -958,8 +1000,11 @@ export async function openSceneFile(file) {
 export function validateScene(data) {
     if (!data || typeof data !== 'object') return { valid: false, error: 'Not a valid JSON object' };
     if (data.format !== 'lixsketch') return { valid: false, error: 'Not a LixSketch scene file (missing format field)' };
-    if (!data.version || data.version > FORMAT_VERSION) return { valid: false, error: `Unsupported version: ${data.version}` };
+    if (!Number.isInteger(data.version) || data.version < 1 || data.version > FORMAT_VERSION) {
+        return { valid: false, error: `Unsupported version: ${data.version}` };
+    }
     if (!Array.isArray(data.shapes)) return { valid: false, error: 'Invalid scene: missing shapes array' };
+    const shapeIDs = new Set();
     for (let index = 0; index < data.shapes.length; index += 1) {
         const shape = data.shapes[index];
         if (!shape || typeof shape !== 'object' || Array.isArray(shape)) {
@@ -967,6 +1012,12 @@ export function validateScene(data) {
         }
         if (!SUPPORTED_SHAPE_TYPES.has(shape.type)) {
             return { valid: false, error: `Unsupported shape type at index ${index}: ${String(shape.type)}` };
+        }
+        if (shape.shapeID) {
+            if (shapeIDs.has(shape.shapeID)) {
+                return { valid: false, error: `Duplicate shape ID "${shape.shapeID}" at index ${index}` };
+            }
+            shapeIDs.add(shape.shapeID);
         }
     }
     return {

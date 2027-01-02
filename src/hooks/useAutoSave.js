@@ -9,6 +9,7 @@ import useAuthStore from '@/store/useAuthStore'
 import { getSessionID } from '@/hooks/useSessionID'
 import { encrypt, generateKey } from '@/utils/encryption'
 import { isRemoteCursorOnly } from '@/utils/canvasMutations'
+import { showToast } from '@/utils/toast'
 import { useProfileStore } from '@/hooks/useGuestProfile'
 import {
   gcLocalScenes,
@@ -17,10 +18,18 @@ import {
   saveSceneLocalSync,
 } from '@/utils/sceneLocalStore'
 import {
+  clearSceneSynced,
+  getStoredScene,
+  isSceneSynced,
+  markSceneSynced,
+  removeSyncedScenes,
+} from '@/utils/localSceneSync'
+import {
   createDirtyTracker,
   createSaveScheduler,
   sceneFingerprint,
 } from '@elixpo/lixsketch/src/core/ScenePersistence.js'
+import { workspaceAuthHeaders } from '@/utils/workspaceAuthHeaders'
 
 const LOCAL_SAVE_KEY_PREFIX = 'lixsketch-autosave'
 const LOCAL_SAVE_META_KEY_PREFIX = 'lixsketch-autosave-meta'
@@ -117,6 +126,11 @@ function setCloudSceneRevision(sessionId, revision) {
   window.__cloudSceneRevision = revision
 }
 
+function clearCloudSceneRevision(sessionId) {
+  if (!sessionId || window.__cloudSceneRevisionSession !== sessionId) return
+  window.__cloudSceneRevision = undefined
+}
+
 // ── Intervals ──
 const LOCAL_BUFFER_INTERVAL = 3_000    // safety net: save if still dirty every 3 seconds
 const LOCAL_SAVE_DEBOUNCE = 400        // quiet period before an idle-time save
@@ -132,12 +146,72 @@ const _dbSaveTimestamps = []
 // explicitly requests a cloud save. This prevents an automatic 404 → POST
 // → workspace-limit loop for guest canvases restored from the browser.
 const _automaticCloudSyncBlocked = new Set()
+// Sessions whose cloud scene exists but could not be read (no key, failed
+// decryption). Uploading would replace a scene nobody here has seen.
+const _unreadCloudScenes = new Set()
+// Sessions showing a blank canvas only because the restore failed. Saving
+// it locally would make it look newer than the cloud scene on the next visit.
+const _failedRestores = new Set()
+const _sceneConflicts = new Map() // sessionId -> { currentRevision, localRevision }
+const _pendingReconcileSessions = new Set()
 let _workspaceDeletionInProgress = false
+
+const RESTORE_ERRORS = {
+  locked: 'This canvas is encrypted and its key is not in this browser. Open it with its full link. Changes here will not be saved.',
+  invalid: 'This canvas could not be decrypted. Changes here will not be saved.',
+  unavailable: 'This canvas could not be loaded. Reload to try again. Changes here will not be saved.',
+}
+
+function isCloudSceneProtected(sessionId) {
+  return _unreadCloudScenes.has(sessionId) || _failedRestores.has(sessionId)
+}
+
+function setSceneConflict(sessionId, conflict) {
+  if (!sessionId) return
+  if (conflict) {
+    _sceneConflicts.set(sessionId, conflict)
+    if (sessionId === getSessionID()) {
+      useUIStore.getState().setSceneConflict?.({ sessionId, ...conflict })
+    }
+    return
+  }
+  _sceneConflicts.delete(sessionId)
+  if (sessionId === getSessionID()) {
+    window.__remoteSceneConflict = null
+  }
+  useUIStore.getState().setSceneConflict?.(null)
+}
+
+export function getSceneConflict(sessionId = getSessionID()) {
+  return sessionId ? (_sceneConflicts.get(sessionId) || null) : null
+}
+
+function makeRestoredSceneInteractive() {
+  // Clear any selection that might have been set during deserialization
+  window.currentShape = null
+  if (typeof window.__deselectTextElement === 'function') window.__deselectTextElement()
+  if (typeof window.disableAllSideBars === 'function') window.disableAllSideBars()
+
+  // Force selection tool active so shapes are clickable/draggable
+  if (window.__sketchEngine && typeof window.__sketchEngine.setActiveTool === 'function') {
+    window.__sketchEngine.setActiveTool('select')
+  } else {
+    window.isSelectionToolActive = true
+  }
+  // Sync Zustand store too so toolbar reflects correct tool
+  try {
+    const store = window.__sketchStoreApi
+    if (store && store.setActiveTool) store.setActiveTool('select')
+  } catch {}
+}
 
 export function beginWorkspaceDeletion() {
   _workspaceDeletionInProgress = true
   const sessionId = getSessionID()
-  if (sessionId) _automaticCloudSyncBlocked.add(sessionId)
+  if (sessionId) {
+    _automaticCloudSyncBlocked.add(sessionId)
+    setSceneConflict(sessionId, null)
+  }
 }
 
 function isRateLimited() {
@@ -168,12 +242,38 @@ async function getOrCreateSessionEncryptionKey(sessionId) {
 // ── Save to the local buffer (IndexedDB, localStorage fallback) ──
 // `sync: true` is the unload path: IndexedDB writes may not commit during
 // pagehide, so write a localStorage body synchronously instead.
+function readLocalMeta(metaKey) {
+  if (!metaKey) return {}
+  try {
+    const parsed = JSON.parse(localStorage.getItem(metaKey))
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function updateLocalMeta(sessionId, patch) {
+  if (!sessionId) return
+  const metaKey = `${LOCAL_SAVE_META_KEY_PREFIX}-${sessionId}`
+  try {
+    localStorage.setItem(metaKey, JSON.stringify({
+      ...readLocalMeta(metaKey),
+      ...patch,
+    }))
+  } catch {}
+}
+
 function writeLocalMeta(metaKey, snapshot) {
   try {
+    const prev = readLocalMeta(metaKey)
+    const baseRevision = getCloudSceneRevision(window.__sessionID)
+      ?? (Number.isInteger(prev.baseRevision) ? prev.baseRevision : undefined)
     localStorage.setItem(metaKey, JSON.stringify({
       workspaceName: snapshot.workspaceName,
       savedAt: Date.now(),
       shapeCount: snapshot.scene.shapes.length,
+      ...(Number.isInteger(baseRevision) ? { baseRevision } : {}),
+      unsynced: true,
     }))
   } catch {}
 }
@@ -183,9 +283,29 @@ function afterLocalSave(snapshot) {
   _lastSnapshot = { json: snapshot.json, version: snapshot.version }
   if (typeof window.__onLocalSave === 'function') window.__onLocalSave()
   const status = useUIStore.getState().saveStatus
-  if (status !== 'local' && status !== 'cloud') {
+  if (status !== 'local' && status !== 'cloud' && !_sceneConflicts.has(window.__sessionID)) {
     useUIStore.getState().setSaveStatus('local')
   }
+}
+
+function localSaveFailed(err) {
+  console.warn('[AutoSave] Local buffer save failed:', err)
+  useUIStore.getState().setSaveStatus('failed')
+  return false
+}
+
+// Keep a local copy of a scene that was just read from the cloud.
+function cacheCloudScene(sessionId, scene, revision) {
+  return saveSceneLocal(`${LOCAL_SAVE_KEY_PREFIX}-${sessionId}`, scene).then((result) => {
+    if (!result.stale) {
+      markSceneSynced(sessionId)
+      updateLocalMeta(sessionId, {
+        ...(Number.isInteger(revision) ? { baseRevision: revision } : {}),
+        unsynced: false,
+      })
+    }
+    return result
+  }).catch(() => {})
 }
 
 function saveToLocalStorage({ sync = false, force = false } = {}) {
@@ -193,6 +313,7 @@ function saveToLocalStorage({ sync = false, force = false } = {}) {
   const key = getLocalSaveKey()
   const metaKey = getLocalSaveMetaKey()
   if (!key || !metaKey) return false
+  if (_failedRestores.has(window.__sessionID)) return false
   // Nothing changed since the last save: skip serialization entirely.
   if (!force && !_tracker.isDirty() && !(sync && _localWriteInFlight)) return true
 
@@ -210,13 +331,9 @@ function saveToLocalStorage({ sync = false, force = false } = {}) {
       if (!result.skipped) writeLocalMeta(metaKey, snapshot)
       afterLocalSave(snapshot)
       return true
-    }).catch((err) => {
-      console.warn('[AutoSave] Local buffer save failed:', err)
-      return false
-    }).finally(() => { _localWriteInFlight = false })
+    }).catch(localSaveFailed).finally(() => { _localWriteInFlight = false })
   } catch (err) {
-    console.warn('[AutoSave] Local buffer save failed:', err)
-    return false
+    return localSaveFailed(err)
   }
 }
 
@@ -230,12 +347,20 @@ function showSaveToast() {
 }
 
 // ── Save to DB (from localStorage buffer) ──
-async function saveToDb({ force = false, keepalive = false } = {}) {
+async function saveToDb({ force = false, keepalive = false, expectedRevision, bypassConflict = false } = {}) {
   if (_workspaceDeletionInProgress) return false
   if (!WORKER_URL) return false
 
   const sessionId = getSessionID()
   if (!sessionId) return false
+  if (isCloudSceneProtected(sessionId)) {
+    if (force) showToast('Not synced: the cloud copy of this canvas could not be opened.', { tone: 'warn', duration: 5000 })
+    return false
+  }
+  if (!bypassConflict && _sceneConflicts.has(sessionId)) {
+    if (force) showRemoteSceneToast('Remote edit conflict — choose a version to keep')
+    return false
+  }
   if (!force && _automaticCloudSyncBlocked.has(sessionId)) return false
 
   if (isRateLimited()) {
@@ -249,12 +374,15 @@ async function saveToDb({ force = false, keepalive = false } = {}) {
   try {
     const authState = useAuthStore.getState()
     const workspaceName = useUIStore.getState().workspaceName || 'Untitled'
+    const versionAtSyncStart = _tracker.version
 
     // Use the in-memory JSON of the last local save when the canvas has
     // not changed since; previously this re-read and LZ-decompressed the
     // whole localStorage buffer on every cloud sync. An explicit save
     // (force) always serializes the canvas as it is now.
     let sceneJSON
+    // While the canvas is clean, the stored local copy is what gets uploaded.
+    const storedScene = _tracker.isDirty() ? null : getStoredScene(sessionId)
     if (!force && _lastSnapshot && !_tracker.isDirty()) {
       sceneJSON = _lastSnapshot.json
     } else {
@@ -265,8 +393,13 @@ async function saveToDb({ force = false, keepalive = false } = {}) {
 
     // Skip the encrypt + upload when the cloud already has this exact scene.
     const fingerprint = sceneFingerprint(sceneJSON)
-    if (_lastCloudFingerprint.get(sessionId) === fingerprint
+    if (!bypassConflict && _lastCloudFingerprint.get(sessionId) === fingerprint
       && Number.isInteger(getCloudSceneRevision(sessionId))) {
+      markSceneSynced(sessionId, storedScene)
+      updateLocalMeta(sessionId, {
+        baseRevision: getCloudSceneRevision(sessionId),
+        ...(!_tracker.isDirty() ? { unsynced: false } : {}),
+      })
       useUIStore.getState().setSaveStatus('cloud')
       return true
     }
@@ -287,11 +420,11 @@ async function saveToDb({ force = false, keepalive = false } = {}) {
       workspaceName,
       createdBy,
       ownerType: authState.isAuthenticated ? 'user' : 'guest',
-      expectedRevision: getCloudSceneRevision(sessionId),
+      expectedRevision: Number.isInteger(expectedRevision) ? expectedRevision : getCloudSceneRevision(sessionId),
     })
     const res = await fetch(`${WORKER_URL}/api/scenes/save`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: workspaceAuthHeaders({ 'Content-Type': 'application/json' }),
       body,
       // keepalive lets the request outlive a closing tab; browsers cap
       // keepalive bodies at 64 KiB, so only use it for small scenes.
@@ -302,6 +435,13 @@ async function saveToDb({ force = false, keepalive = false } = {}) {
       const saved = await res.json().catch(() => ({}))
       setCloudSceneRevision(sessionId, saved.revision)
       _lastCloudFingerprint.set(sessionId, fingerprint)
+      setSceneConflict(sessionId, null)
+      markSceneSynced(sessionId, storedScene)
+      const stillClean = _tracker.version === versionAtSyncStart && !_tracker.isDirty()
+      updateLocalMeta(sessionId, {
+        ...(Number.isInteger(saved.revision) ? { baseRevision: saved.revision } : {}),
+        ...(stillClean ? { unsynced: false } : {}),
+      })
       _automaticCloudSyncBlocked.delete(sessionId)
       recordDbSave()
       useUIStore.getState().setSaveStatus('cloud')
@@ -312,11 +452,21 @@ async function saveToDb({ force = false, keepalive = false } = {}) {
       return true
     } else if (res.status === 409) {
       const data = await res.json().catch(() => ({}))
-      window.__remoteSceneConflict = data
-      console.warn('[AutoSave] Remote edit conflict — cloud save paused', data)
+      const localRevision = getCloudSceneRevision(sessionId)
+        ?? _sceneConflicts.get(sessionId)?.localRevision
+        ?? (Number.isInteger(data.expectedRevision) ? data.expectedRevision : undefined)
+      const conflict = { ...data, currentRevision: data.currentRevision, localRevision }
+      _lastCloudFingerprint.delete(sessionId)
+      updateLocalMeta(sessionId, {
+        ...(Number.isInteger(localRevision) ? { baseRevision: localRevision } : {}),
+        unsynced: true,
+      })
+      window.__remoteSceneConflict = conflict
+      setSceneConflict(sessionId, conflict)
+      console.warn('[AutoSave] Remote edit conflict — cloud save paused', conflict)
       useUIStore.getState().setSaveStatus('failed')
-      window.dispatchEvent(new CustomEvent('lix-remote-scene-conflict', { detail: data }))
-      showRemoteSceneToast('Remote edit conflict — reload before saving')
+      window.dispatchEvent(new CustomEvent('lix-remote-scene-conflict', { detail: conflict }))
+      showRemoteSceneToast('Remote edit conflict — choose a version to keep')
       return false
     } else if (res.status === 429) {
       _automaticCloudSyncBlocked.add(sessionId)
@@ -345,6 +495,56 @@ export async function triggerCloudSync() {
   const ok = await saveToDb({ force: true })
   if (ok) showSaveToast()
   return ok
+}
+
+/** Conflict choice: save this tab's version over the newer cloud version. */
+export async function keepLocalSceneVersion() {
+  const sessionId = getSessionID()
+  const conflict = sessionId ? _sceneConflicts.get(sessionId) : null
+  if (!conflict) return false
+  await saveToLocalStorage({ force: true })
+  const ok = await saveToDb({
+    force: true,
+    expectedRevision: conflict.currentRevision,
+    bypassConflict: true,
+  })
+  if (ok) showSaveToast()
+  return ok
+}
+
+/** Conflict choice: drop this tab's version and load the newer cloud copy. */
+export async function loadCloudSceneVersion() {
+  const sessionId = getSessionID()
+  const serializer = window.__sceneSerializer
+  if (!WORKER_URL || !sessionId || !serializer) {
+    throw new Error('Cloud scene unavailable')
+  }
+  const res = await fetch(`${WORKER_URL}/api/scenes/load?sessionId=${encodeURIComponent(sessionId)}&touch=0`, { cache: 'no-store' })
+  if (!res.ok) throw new Error(`Could not load the cloud scene (${res.status})`)
+  const data = await res.json()
+  if (!data.encryptedData) throw new Error('Cloud scene is empty')
+  const encKey = useUIStore.getState().loadEncryptionKeyForSession?.(sessionId)
+  if (!encKey) throw new Error('Missing encryption key')
+  const { decrypt } = await import('@/utils/encryption')
+  const sceneData = JSON.parse(await decrypt(data.encryptedData, encKey))
+  if (sceneData?.format !== 'lixsketch' || !Array.isArray(sceneData.shapes)) {
+    throw new Error('Cloud scene is invalid')
+  }
+  normalizeSceneColorsForTheme(sceneData, useUIStore.getState().resolvedTheme)
+  window.__applyingAgentScene = true
+  try {
+    serializer.load(sceneData)
+    markSceneLoaded()
+    setSceneConflict(sessionId, null)
+    setCloudSceneRevision(sessionId, data.revision)
+    await cacheCloudScene(sessionId, sceneData, data.revision)
+    makeRestoredSceneInteractive()
+    if (data.workspaceName) useUIStore.getState().setWorkspaceName?.(data.workspaceName)
+    useUIStore.getState().setSaveStatus('cloud')
+  } finally {
+    setTimeout(() => { window.__applyingAgentScene = false }, 0)
+  }
+  return sceneData
 }
 
 /**
@@ -379,30 +579,13 @@ export default function useAutoSave() {
     let cancelled = false
     let restoreFrame = null
     let backgroundTimer = null
+    let reconcileSessionId = null
     const restoreStartedAt = performance.now()
+    useUIStore.getState().setSceneConflict?.(null)
 
     const isLocalhost = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
     if (!isLocalhost) {
       useUIStore.getState().setCanvasLoading(true, 'Restoring canvas...')
-    }
-
-    const makeRestoredSceneInteractive = () => {
-        // Clear any selection that might have been set during deserialization
-        window.currentShape = null
-        if (typeof window.__deselectTextElement === 'function') window.__deselectTextElement()
-        if (typeof window.disableAllSideBars === 'function') window.disableAllSideBars()
-
-        // Force selection tool active so shapes are clickable/draggable
-        if (window.__sketchEngine && typeof window.__sketchEngine.setActiveTool === 'function') {
-          window.__sketchEngine.setActiveTool('select')
-        } else {
-          window.isSelectionToolActive = true
-        }
-        // Sync Zustand store too so toolbar reflects correct tool
-        try {
-          const store = window.__sketchStoreApi
-          if (store && store.setActiveTool) store.setActiveTool('select')
-        } catch {}
     }
 
     const finishRestore = (source, shapeCount = 0) => {
@@ -418,17 +601,8 @@ export default function useAutoSave() {
       console.log(`[AutoSave] Canvas ready from ${source} in ${durationMs}ms (${shapeCount} shapes)`)
     }
 
-    const cleanupStaleCaches = (currentKey, currentMetaKey) => {
-      try {
-        const keysToRemove = []
-        for (let i = 0; i < localStorage.length; i++) {
-          const key = localStorage.key(i)
-          if (!key || !key.startsWith(LOCAL_SAVE_KEY_PREFIX)) continue
-          if (key === currentKey || key === currentMetaKey) continue
-          keysToRemove.push(key)
-        }
-        keysToRemove.forEach((key) => localStorage.removeItem(key))
-      } catch {}
+    const cleanupStaleCaches = () => {
+      removeSyncedScenes(getSessionID())
       // IndexedDB bodies/assets whose pointer was just removed.
       void gcLocalScenes()
     }
@@ -443,7 +617,7 @@ export default function useAutoSave() {
       return Date.parse(iso) || 0
     }
 
-    const fetchCloudScene = async (showLoading = false) => {
+    const fetchCloudScene = async (showLoading = false, { updateRevision = true } = {}) => {
       if (!WORKER_URL) return { status: 'unavailable' }
       try {
         if (showLoading) useUIStore.getState().setCanvasLoading(true, 'Fetching from cloud...')
@@ -451,21 +625,35 @@ export default function useAutoSave() {
         const res = await fetch(`${WORKER_URL}/api/scenes/load?sessionId=${sessionId}`)
         if (!res.ok || cancelled) return { status: 'unavailable' }
         const data = await res.json()
-        setCloudSceneRevision(sessionId, data.revision)
+        if (!data.encryptedData) clearSceneSynced(sessionId)
+        if (updateRevision) setCloudSceneRevision(sessionId, data.revision)
         if (data.missing || !data.encryptedData) {
+          clearCloudSceneRevision(sessionId)
           _automaticCloudSyncBlocked.add(sessionId)
+          _unreadCloudScenes.delete(sessionId)
+          _failedRestores.delete(sessionId)
           return { status: 'missing', metadata: data }
         }
 
+        // Protected until the scene has actually been read.
+        _unreadCloudScenes.add(sessionId)
         const encKey = useUIStore.getState().loadEncryptionKeyForSession(sessionId)
         if (!encKey) return { status: 'locked', metadata: data }
         const { decrypt } = await import('@/utils/encryption')
-        const decrypted = await decrypt(data.encryptedData, encKey)
-        const sceneData = JSON.parse(decrypted)
-        if (cancelled || sceneData?.format !== 'lixsketch' || !Array.isArray(sceneData.shapes)) {
+        let sceneData
+        try {
+          sceneData = JSON.parse(await decrypt(data.encryptedData, encKey))
+        } catch (err) {
+          console.warn('[AutoSave] Cloud scene could not be decrypted:', err)
           return { status: 'invalid' }
         }
+        if (sceneData?.format !== 'lixsketch' || !Array.isArray(sceneData.shapes)) {
+          return { status: 'invalid' }
+        }
+        _unreadCloudScenes.delete(sessionId)
+        if (cancelled) return { status: 'unavailable' }
 
+        _failedRestores.delete(sessionId)
         _automaticCloudSyncBlocked.delete(sessionId)
         normalizeSceneColorsForTheme(sceneData, useUIStore.getState().resolvedTheme)
         return { status: 'found', sceneData, metadata: data }
@@ -477,10 +665,19 @@ export default function useAutoSave() {
 
     const restoreFromCloud = async (serializer, currentKey) => {
       const cloud = await fetchCloudScene(true)
-      if (cloud.status !== 'found' || cancelled) return false
+      if (cancelled) return false
+      if (cloud.status !== 'found') {
+        const message = RESTORE_ERRORS[cloud.status]
+        if (message && WORKER_URL) {
+          _failedRestores.add(getSessionID())
+          useUIStore.getState().setSaveStatus('failed')
+          showToast(message, { tone: 'warn', duration: 10_000 })
+        }
+        return false
+      }
       serializer.load(cloud.sceneData)
       markSceneLoaded()
-      if (currentKey) void saveSceneLocal(currentKey, cloud.sceneData).catch(() => {})
+      if (currentKey) cacheCloudScene(getSessionID(), cloud.sceneData, cloud.metadata.revision)
       if (cloud.metadata.workspaceName) {
         useUIStore.getState().setWorkspaceName(cloud.metadata.workspaceName)
       }
@@ -530,43 +727,99 @@ export default function useAutoSave() {
         if (sceneData?.format === 'lixsketch' && Array.isArray(sceneData.shapes)) {
           try {
             normalizeSceneColorsForTheme(sceneData, useUIStore.getState().resolvedTheme)
+            const restoredShapes = JSON.stringify(sceneData.shapes)
             serializer.load(sceneData)
             markSceneLoaded()
-            const meta = currentMetaKey ? localStorage.getItem(currentMetaKey) : null
+            const sessionId = getSessionID()
+            const meta = readLocalMeta(currentMetaKey)
             let localSavedAt = local.savedAt || Date.parse(sceneData.createdAt) || 0
-            if (meta) {
-              try {
-                const { workspaceName, savedAt } = JSON.parse(meta)
-                if (workspaceName) useUIStore.getState().setWorkspaceName(workspaceName)
-                if (Number.isFinite(savedAt)) localSavedAt = savedAt
-              } catch {}
+            if (meta.workspaceName) useUIStore.getState().setWorkspaceName(meta.workspaceName)
+            if (Number.isFinite(meta.savedAt)) localSavedAt = meta.savedAt
+            const localBaseRevision = Number.isInteger(meta.baseRevision) ? meta.baseRevision : undefined
+            const localUnsynced = typeof meta.unsynced === 'boolean'
+              ? meta.unsynced
+              : Boolean(Number.isInteger(localBaseRevision) && !isSceneSynced(sessionId))
+            if (Number.isInteger(localBaseRevision)) {
+              setCloudSceneRevision(sessionId, localBaseRevision)
             }
             useUIStore.getState().setSaveStatus('local')
             // Treat a restored browser buffer as local-only until the
             // background lookup proves that its cloud row exists.
-            _automaticCloudSyncBlocked.add(getSessionID())
+            _automaticCloudSyncBlocked.add(sessionId)
+            reconcileSessionId = sessionId
+            _pendingReconcileSessions.add(sessionId)
             finishRestore('local', sceneData.shapes.length)
             backgroundTimer = setTimeout(async () => {
-              cleanupStaleCaches(currentKey, currentMetaKey)
-              const cloud = await fetchCloudScene()
-              if (cancelled) return
-              if (cloud.status !== 'found') return
-              const cloudUpdatedAt = parseCloudTimestamp(cloud.metadata.updatedAt)
-              // Never clobber edits made since the instant local render.
-              if (cloudUpdatedAt > localSavedAt && !_tracker.isDirty()) {
-                serializer.load(cloud.sceneData)
-                markSceneLoaded()
-                void saveSceneLocal(currentKey, cloud.sceneData).catch(() => {})
-                makeRestoredSceneInteractive()
-                if (cloud.metadata.workspaceName) {
-                  useUIStore.getState().setWorkspaceName(cloud.metadata.workspaceName)
+              try {
+                cleanupStaleCaches()
+                const cloud = await fetchCloudScene(false, { updateRevision: false })
+                if (cancelled) return
+                if (cloud.status !== 'found') return
+                const cloudRev = Number.isInteger(cloud.metadata.revision) ? cloud.metadata.revision : undefined
+                const cloudUpdatedAt = parseCloudTimestamp(cloud.metadata.updatedAt)
+                // Closing a page uploads its scene, so after a reload the cloud
+                // copy is usually newer but identical to what was restored.
+                const cloudDiffers = JSON.stringify(cloud.sceneData.shapes) !== restoredShapes
+                // Never clobber edits made since the instant local render. Edits
+                // that were already autosaved no longer count as dirty.
+                const hasNewEdits = _tracker.isDirty()
+                  || JSON.stringify(serializer.save().shapes) !== restoredShapes
+                const hasBaseRevision = Number.isInteger(localBaseRevision) && Number.isInteger(cloudRev)
+                const cloudMovedAhead = hasBaseRevision && cloudRev > localBaseRevision
+                const localHasUnsyncedEdits = localUnsynced || hasNewEdits
+
+                if (!cloudDiffers) {
+                  setCloudSceneRevision(sessionId, cloudRev)
+                  if (!hasNewEdits) {
+                    markSceneSynced(sessionId)
+                    updateLocalMeta(sessionId, {
+                      ...(Number.isInteger(cloudRev) ? { baseRevision: cloudRev } : {}),
+                      unsynced: false,
+                    })
+                    if (cloud.metadata.workspaceName) {
+                      useUIStore.getState().setWorkspaceName(cloud.metadata.workspaceName)
+                    }
+                    useUIStore.getState().setSaveStatus('cloud')
+                    window.__canvasRestoreMetrics.reconciledFrom = 'cloud'
+                  } else {
+                    saveToDb()
+                  }
+                  return
                 }
-                useUIStore.getState().setSaveStatus('cloud')
-                window.__canvasRestoreMetrics.reconciledFrom = 'cloud'
-              } else {
-                // The row exists and local edits are newer, so reconcile the
-                // browser buffer up to that same cloud workspace.
-                saveToDb()
+
+                if (cloudMovedAhead && localHasUnsyncedEdits) {
+                  const conflict = { currentRevision: cloudRev, localRevision: localBaseRevision }
+                  _lastCloudFingerprint.delete(sessionId)
+                  window.__remoteSceneConflict = conflict
+                  setSceneConflict(sessionId, conflict)
+                  useUIStore.getState().setSaveStatus('failed')
+                  window.dispatchEvent(new CustomEvent('lix-remote-scene-conflict', { detail: conflict }))
+                  return
+                }
+
+                const shouldLoadCloud = cloudMovedAhead
+                  ? !localHasUnsyncedEdits
+                  : (hasBaseRevision
+                    ? (!localHasUnsyncedEdits && cloudUpdatedAt > localSavedAt)
+                    : (cloudUpdatedAt > localSavedAt && !hasNewEdits))
+                setCloudSceneRevision(sessionId, cloudRev)
+                if (shouldLoadCloud) {
+                  serializer.load(cloud.sceneData)
+                  markSceneLoaded()
+                  cacheCloudScene(sessionId, cloud.sceneData, cloudRev)
+                  makeRestoredSceneInteractive()
+                  if (cloud.metadata.workspaceName) {
+                    useUIStore.getState().setWorkspaceName(cloud.metadata.workspaceName)
+                  }
+                  useUIStore.getState().setSaveStatus('cloud')
+                  window.__canvasRestoreMetrics.reconciledFrom = 'cloud'
+                } else {
+                  // The row exists and local edits are newer, so reconcile the
+                  // browser buffer up to that same cloud workspace.
+                  saveToDb()
+                }
+              } finally {
+                _pendingReconcileSessions.delete(sessionId)
               }
             }, 1000)
             return
@@ -578,7 +831,7 @@ export default function useAutoSave() {
 
       const restoredFromCloud = await restoreFromCloud(serializer, currentKey)
       if (!restoredFromCloud) finishRestore('blank')
-      backgroundTimer = setTimeout(() => cleanupStaleCaches(currentKey, currentMetaKey), 0)
+      backgroundTimer = setTimeout(cleanupStaleCaches, 0)
     }
 
     // Start immediately. The previous 800 ms delay consumed most of the
@@ -589,6 +842,8 @@ export default function useAutoSave() {
       cancelled = true
       if (restoreFrame !== null) cancelAnimationFrame(restoreFrame)
       if (backgroundTimer !== null) clearTimeout(backgroundTimer)
+      if (reconcileSessionId) _pendingReconcileSessions.delete(reconcileSessionId)
+      useUIStore.getState().setSceneConflict?.(null)
     }
   }, [isInRoom])
 
@@ -770,7 +1025,7 @@ export default function useAutoSave() {
 
         const res = await fetch(`${WORKER_URL}/api/scenes/save`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: workspaceAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             sessionId,
             encryptedData,
@@ -785,6 +1040,12 @@ export default function useAutoSave() {
           const saved = await res.json().catch(() => ({}))
           setCloudSceneRevision(sessionId, saved.revision)
           _lastCloudFingerprint.set(sessionId, sceneFingerprint(sceneJSON))
+          if (getStoredScene(sessionId)) {
+            updateLocalMeta(sessionId, {
+              ...(Number.isInteger(saved.revision) ? { baseRevision: saved.revision } : {}),
+              unsynced: false,
+            })
+          }
           useUIStore.getState().setSaveStatus('cloud')
           useUIStore.getState().setSessionEncryptionKey?.(key, sessionId)
           console.log('[AutoSave] New workspace saved to cloud')
@@ -815,7 +1076,7 @@ export default function useAutoSave() {
       if (applying || document.visibilityState === 'hidden') return
       const sessionId = getSessionID()
       const serializer = window.__sceneSerializer
-      if (!sessionId || !serializer) return
+      if (!sessionId || !serializer || _pendingReconcileSessions.has(sessionId)) return
       try {
         const response = await fetch(`${WORKER_URL}/api/scenes/load?sessionId=${encodeURIComponent(sessionId)}&touch=0&meta=1`, { cache: 'no-store' })
         if (!response.ok) return
@@ -831,9 +1092,17 @@ export default function useAutoSave() {
         if (useUIStore.getState().saveStatus !== 'cloud') {
           if (warnedRevision !== revision) {
             warnedRevision = revision
-            window.__remoteSceneConflict = { currentRevision: revision, localRevision }
-            window.dispatchEvent(new CustomEvent('lix-remote-scene-conflict', { detail: window.__remoteSceneConflict }))
-            showRemoteSceneToast('A remote edit is waiting — reload to avoid overwriting it')
+            const conflict = { currentRevision: revision, localRevision }
+            _lastCloudFingerprint.delete(sessionId)
+            updateLocalMeta(sessionId, {
+              baseRevision: localRevision,
+              unsynced: true,
+            })
+            window.__remoteSceneConflict = conflict
+            setSceneConflict(sessionId, conflict)
+            useUIStore.getState().setSaveStatus('failed')
+            window.dispatchEvent(new CustomEvent('lix-remote-scene-conflict', { detail: conflict }))
+            showRemoteSceneToast('A remote edit is waiting — choose a version to keep')
           }
           return
         }
@@ -850,8 +1119,7 @@ export default function useAutoSave() {
         window.__applyingAgentScene = true
         serializer.load(sceneData)
         markSceneLoaded()
-        const localKey = getLocalSaveKey()
-        if (localKey) void saveSceneLocal(localKey, sceneData).catch(() => {})
+        cacheCloudScene(sessionId, sceneData, revision)
         if (scenePayload.workspaceName) useUIStore.getState().setWorkspaceName(scenePayload.workspaceName)
         setCloudSceneRevision(sessionId, revision)
         useUIStore.getState().setSaveStatus('cloud')

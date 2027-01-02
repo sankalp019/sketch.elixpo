@@ -1,7 +1,7 @@
 /* eslint-disable */
 import { getThemeForeground as getThemeStroke } from '../utils/themeColors.js';
 // Arrow tool event handlers - extracted from drawArrow.js
-import { pushCreateAction, pushDeleteAction, pushOptionsChangeAction, pushTransformAction, pushFrameAttachmentAction, beginUndoBatch, endUndoBatch } from '../core/UndoRedo.js';
+import { pushCreateAction, pushDeleteAction, pushOptionsChangeAction, pushTransformAction, pushFrameAttachmentAction, beginUndoBatch, endUndoBatch, noteDetachedArrowEnds } from '../core/UndoRedo.js';
 import { isTypingTarget } from '../EngineShortcuts.js';
 import { calculateSnap, clearSnapGuides } from '../core/SnapGuides.js';
 import { snapToAngle } from '../core/DrawConstraints.js';
@@ -61,7 +61,7 @@ function deleteCurrentShape() {
         if (currentShape.group.parentNode) {
             currentShape.group.parentNode.removeChild(currentShape.group);
         }
-        pushDeleteAction(currentShape);
+        pushDeleteAction(currentShape, { shapeIndex: idx });
         currentShape = null;
         disableAllSideBars();
     }
@@ -320,6 +320,11 @@ if (isDrawingArrow && currentArrow) {
             currentArrow.attachToShape(false, endAttachment.shape, endAttachment.attachment);
         }
 
+        // Drawing inside a frame is one undo step. The create action goes first so
+        // that redo puts the arrow on the canvas before clipping it to the frame.
+        const undoBatch = beginUndoBatch();
+        pushCreateAction(currentArrow);
+
         // Check for frame containment and track attachment
         const finalFrame = hoveredFrameArrow;
         if (finalFrame) {
@@ -327,9 +332,7 @@ if (isDrawingArrow && currentArrow) {
             // Track the attachment for undo
             pushFrameAttachmentAction(finalFrame, currentArrow, 'attach', null);
         }
-
-        // Push create action for undo/redo
-        pushCreateAction(currentArrow);
+        endUndoBatch(undoBatch, 'draw-in-frame');
 
         // Auto-select the drawn arrow and switch to selection tool
         const drawnArrow = currentArrow;
@@ -368,6 +371,8 @@ if (isDragging && dragOldPosArrow && currentShape) {
     
     const frameChanged = oldPos.parentFrame !== newPos.parentFrame;
 
+    // The move and the frame change are one undo step
+    const undoBatch = beginUndoBatch();
     if (stateChanged || frameChanged) {
         pushTransformAction(currentShape, oldPos, newPos);
     }
@@ -398,6 +403,7 @@ if (isDragging && dragOldPosArrow && currentShape) {
             draggedShapeInitialFrameArrow.restoreToFrame(currentShape);
         }
     }
+    endUndoBatch(undoBatch, 'move-between-frames');
     
     draggedShapeInitialFrameArrow = null;
     dragOldPosArrow = null;
@@ -579,14 +585,22 @@ function cleanupAttachments(deletedShape) {
         targetShape = shapes.find(s => s.group === deletedShape || s.element === deletedShape) || deletedShape;
     }
 
+    const detachedEnds = [];
+    const noteEnd = (arrow, key) => {
+        const { side, offset } = arrow[key];
+        detachedEnds.push({ arrow, key, side, offset: { ...offset } });
+    };
+
     shapes.forEach(shape => {
         if (shape instanceof Arrow) {
             let needsDraw = false;
             if (shape.attachedToStart && shape.attachedToStart.shape === targetShape) {
+                noteEnd(shape, 'attachedToStart');
                 shape.detachFromShape(true);
                 needsDraw = true;
             }
             if (shape.attachedToEnd && shape.attachedToEnd.shape === targetShape) {
+                noteEnd(shape, 'attachedToEnd');
                 shape.detachFromShape(false);
                 needsDraw = true;
             }
@@ -595,6 +609,8 @@ function cleanupAttachments(deletedShape) {
             }
         }
     });
+    // Undoing the delete re-attaches these.
+    noteDetachedArrowEnds(targetShape, detachedEnds);
 }
 
 // Expose arrow tool settings on window for React sidebar bridge

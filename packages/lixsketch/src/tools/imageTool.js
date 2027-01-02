@@ -1,6 +1,6 @@
 /* eslint-disable */
 // Image tool event handlers - extracted from imageTool.js
-import { pushCreateAction, pushDeleteAction, pushTransformAction, pushFrameAttachmentAction } from '../core/UndoRedo.js';
+import { pushCreateAction, pushDeleteAction, pushTransformAction, pushFrameAttachmentAction, beginUndoBatch, endUndoBatch } from '../core/UndoRedo.js';
 import { isTypingTarget } from '../EngineShortcuts.js';
 import { updateAttachedArrows as updateArrowsForShape, cleanupAttachments } from './arrowTool.js';
 import { compressImage } from '../utils/imageCompressor.js';
@@ -485,15 +485,9 @@ const handleMouseDownImage = async (e) => {
             console.warn('shapes array not found - arrows and frames may not work with images');
         }
 
-        // Check for frame containment and track attachment
-        const finalFrame = hoveredFrameImage;
-        if (finalFrame) {
-            finalFrame.addShapeToFrame(imageShape);
-            // Track the attachment for undo
-            pushFrameAttachmentAction(finalFrame, imageShape, 'attach', null);
-        }
-
-        // Add to undo stack for image creation
+        // Placing inside a frame is one undo step. The create action goes first so
+        // that redo puts the image on the canvas before clipping it to the frame.
+        const undoBatch = beginUndoBatch();
         pushCreateAction({
             type: 'image',
             element: imageShape,
@@ -521,6 +515,15 @@ const handleMouseDownImage = async (e) => {
                 }
             }
         });
+
+        // Check for frame containment and track attachment
+        const finalFrame = hoveredFrameImage;
+        if (finalFrame) {
+            finalFrame.addShapeToFrame(imageShape);
+            // Track the attachment for undo
+            pushFrameAttachmentAction(finalFrame, imageShape, 'attach', null);
+        }
+        endUndoBatch(undoBatch, 'draw-in-frame');
 
         // Track image size for room limit
         const placedFileSize = window.__pendingImageFileSize || 0;
@@ -1196,6 +1199,8 @@ function stopInteracting() {
                            newPos.rotation !== oldPos.rotation;
         const frameChanged = oldPosWithFrame.parentFrame !== newPosWithFrame.parentFrame;
 
+        // The move and the frame change are one undo step
+        const undoBatch = beginUndoBatch();
         if (stateChanged || frameChanged) {
             pushTransformAction({
                 type: 'image',
@@ -1255,6 +1260,7 @@ function stopInteracting() {
                 draggedShapeInitialFrameImage.restoreToFrame(imageShape);
             }
         }
+        endUndoBatch(undoBatch, 'move-between-frames');
         
         draggedShapeInitialFrameImage = null;
     }
@@ -1320,27 +1326,12 @@ function deleteCurrentImage() {
         const freedBytes = selectedImage.__fileSize || 0;
         window.__roomImageBytesUsed = Math.max(0, (window.__roomImageBytesUsed || 0) - freedBytes);
 
-        // If image is hosted on Cloudinary, delete it from storage
-        const imgHref = selectedImage.getAttribute('href') || selectedImage.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '';
-        if (imgHref.includes('cloudinary.com') || imgHref.includes('res.cloudinary')) {
-            const match = imgHref.match(/\/upload\/(?:v\d+\/)?(lixsketch\/.+?)(?:\.\w+)?$/);
-            if (match) {
-                const publicId = match[1];
-                const isPersonal = selectedImage.getAttribute('data-storage-provider') === 'user_cloudinary';
-                const workerUrl = window.__WORKER_URL;
-                const deleteUrl = isPersonal ? '/api/images/personal-delete' : (workerUrl ? `${workerUrl}/api/images/delete` : null);
-                if (deleteUrl) {
-                    fetch(deleteUrl, {
-                        method: 'DELETE',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ publicId }),
-                    }).catch(err => console.warn('[ImageTool] Cloudinary cleanup failed:', err));
-                }
-            }
-        }
+        // The uploaded file stays in storage: undo restores this shape, and
+        // copies of the image share the same URL.
 
+        let idx = -1;
         if (imageShape) {
-            const idx = shapes.indexOf(imageShape);
+            idx = shapes.indexOf(imageShape);
             if (idx !== -1) shapes.splice(idx, 1);
 
             // Remove the group (which contains the image)
@@ -1361,7 +1352,7 @@ function deleteCurrentImage() {
         
         // Push delete action for undo
         if (imageShape) {
-            pushDeleteAction(imageShape);
+            pushDeleteAction(imageShape, { shapeIndex: idx });
         }
         
         // Clean up selection

@@ -329,8 +329,8 @@ export function layerActionForShortcut(e) {
 }
 
 /**
- * Apply a layer action to every selected shape, ordered so relative
- * stacking inside the selection is preserved.
+ * Apply a layer action to every selected shape as one undoable step, ordered
+ * so relative stacking inside the selection is preserved.
  */
 export function applyLayerAction(action, win) {
     const w = getWin(win);
@@ -341,8 +341,49 @@ export function applyLayerAction(action, win) {
     targets.sort((a, b) => order.indexOf(a) - order.indexOf(b));
     // Moving up: handle the top-most first so shapes don't leapfrog each other.
     if (action === 'bringForward' || action === 'sendToBack') targets.reverse();
+    const batch = typeof w.beginUndoBatch === 'function' ? w.beginUndoBatch() : null;
     for (const shape of targets) layer[action](shape);
+    if (batch !== null && typeof w.endUndoBatch === 'function') w.endUndoBatch(batch, 'layer-order');
     return targets.length;
+}
+
+// ── Group / ungroup ─────────────────────────────────────────────────
+
+function setGroupId(targets, groupId, w) {
+    const changes = targets.map((shape) => ({
+        shape,
+        oldGroupId: shape.groupId || null,
+        newGroupId: groupId,
+    }));
+    for (const shape of targets) shape.groupId = groupId;
+    if (typeof w.pushGroupChangeAction === 'function') w.pushGroupChangeAction(changes);
+    if (typeof w.multiSelection?.updateControls === 'function') w.multiSelection.updateControls();
+    return targets.length;
+}
+
+/**
+ * Put every shape of the multi-selection in one new group, so clicking one
+ * selects them all. Returns the number of shapes grouped (0 for fewer than 2).
+ */
+export function groupSelection(win) {
+    const w = getWin(win);
+    const targets = Array.from(w.multiSelection?.selectedShapes || []);
+    if (targets.length < 2) return 0;
+    const groupId = `g-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    return setGroupId(targets, groupId, w);
+}
+
+/**
+ * Dissolve every group the selection touches, including group-mates that are
+ * not selected. Returns the number of shapes ungrouped.
+ */
+export function ungroupSelection(win) {
+    const w = getWin(win);
+    const selected = w.multiSelection?.selectedShapes;
+    const targets = selected?.size > 0 ? Array.from(selected) : [w.currentShape].filter(Boolean);
+    const groupIds = new Set(targets.map((shape) => shape.groupId).filter(Boolean));
+    if (!groupIds.size || !Array.isArray(w.shapes)) return 0;
+    return setGroupId(w.shapes.filter((shape) => groupIds.has(shape.groupId)), null, w);
 }
 
 // ── Copy / paste styles ─────────────────────────────────────────────
@@ -417,14 +458,27 @@ export function applyStyleToShape(shape, style, win) {
         }
     }
     if (style.labelColor !== undefined && shape.labelColor !== undefined && shape.labelColor !== style.labelColor) {
+        const oldLabel = { labelColor: shape.labelColor };
         shape.labelColor = style.labelColor;
+        if (typeof w.pushLabelChangeAction === 'function') {
+            w.pushLabelChangeAction(shape, oldLabel, { labelColor: style.labelColor });
+        }
         changed = true;
     }
     const color = style.textColor || style.stroke;
     if (shape.shapeName === 'text' && color) {
         const textEl = shape.group?.querySelector?.('text');
-        if (textEl && textEl.getAttribute('fill') !== color) {
+        const oldColor = textEl?.getAttribute('fill');
+        if (textEl && oldColor !== color) {
             textEl.setAttribute('fill', color);
+            if (typeof w.pushOptionsChangeAction === 'function') {
+                // Same action shape as the text tool's color picker.
+                w.pushOptionsChangeAction(
+                    { type: 'text', element: shape.group, shapeName: 'text' },
+                    { color: oldColor },
+                    { color },
+                );
+            }
             changed = true;
         }
     }
@@ -852,6 +906,92 @@ export function flipSelection(axis, win, explicitTargets = null) {
     return flipped;
 }
 
+/**
+ * Delete a single shape consistently across keyboard shortcuts and context menus.
+ * Preserves regular-frame child snapshots (including nested sub-frames), outer
+ * parent-frame membership for undo/redo, diagram-frame teardown, and attachments.
+ */
+export function deleteSingleShape(shape, win) {
+    const w = getWin(win);
+    if (!shape) return false;
+
+    const shapes = w.shapes;
+    const isFrame = shape.shapeName === 'frame';
+    const isDiagramFrame = isFrame && !!shape._diagramType;
+
+    // Capture stacking order and outer frame membership before detaching.
+    const idx = Array.isArray(shapes) ? shapes.indexOf(shape) : -1;
+    const parentFrame = shape.parentFrame || null;
+    const frameIndex = parentFrame && Array.isArray(parentFrame.containedShapes)
+        ? parentFrame.containedShapes.indexOf(shape)
+        : -1;
+
+    // Issue #24 bug #7: regular (non-diagram) frames orphan children back to
+    // the SVG root and keep child references in childSnapshot for undo/redo.
+    let childSnapshot = null;
+    if (isFrame && !isDiagramFrame) {
+        childSnapshot = [...(shape.containedShapes || [])];
+        for (const child of childSnapshot) {
+            if (!child || child === shape) continue;
+            const el = child.group || child.element;
+            if (el) {
+                if (shape.clipGroup && el.parentNode === shape.clipGroup) {
+                    shape.clipGroup.removeChild(el);
+                }
+                if (w.svg && el.parentNode !== w.svg) w.svg.appendChild(el);
+            }
+            if (child.shapeName === 'frame' && child.clipGroup) {
+                if (shape.clipGroup && child.clipGroup.parentNode === shape.clipGroup) {
+                    shape.clipGroup.removeChild(child.clipGroup);
+                }
+                if (w.svg && child.clipGroup.parentNode !== w.svg) w.svg.appendChild(child.clipGroup);
+            }
+            child.parentFrame = null;
+            delete child.isBeingMovedByFrame;
+        }
+        shape.containedShapes = [];
+    }
+
+    if (typeof w.cleanupAttachments === 'function') {
+        w.cleanupAttachments(shape);
+    }
+    if (parentFrame && typeof parentFrame.removeShapeFromFrame === 'function') {
+        parentFrame.removeShapeFromFrame(shape);
+    }
+
+    if (isFrame && !isDiagramFrame) {
+        if (shape.group && shape.group.parentNode) shape.group.parentNode.removeChild(shape.group);
+        if (shape.clipGroup && shape.clipGroup.parentNode) shape.clipGroup.parentNode.removeChild(shape.clipGroup);
+        if (shape.clipPath && shape.clipPath.parentNode) shape.clipPath.parentNode.removeChild(shape.clipPath);
+    } else if (isDiagramFrame && typeof shape.destroy === 'function') {
+        shape.destroy();
+    } else {
+        const el = shape.group || shape.element;
+        if (el && el.parentNode) el.parentNode.removeChild(el);
+        if (isDiagramFrame) {
+            if (shape.clipGroup && shape.clipGroup.parentNode) shape.clipGroup.parentNode.removeChild(shape.clipGroup);
+            if (shape.clipPath && shape.clipPath.parentNode) shape.clipPath.parentNode.removeChild(shape.clipPath);
+        }
+    }
+
+    if (Array.isArray(shapes)) {
+        const currentIdx = shapes.indexOf(shape);
+        if (currentIdx !== -1) shapes.splice(currentIdx, 1);
+    }
+
+    if (typeof w.pushDeleteAction === 'function') {
+        w.pushDeleteAction(shape, {
+            shapeIndex: idx,
+            ...(childSnapshot ? { childSnapshot } : {}),
+            ...(parentFrame ? { parentFrame, ...(frameIndex >= 0 ? { frameIndex } : {}) } : {}),
+        });
+    }
+
+    if (w.currentShape === shape) w.currentShape = null;
+    if (typeof w.disableAllSideBars === 'function') w.disableAllSideBars();
+    return true;
+}
+
 export function initCanvasCommands() {
     if (typeof window === 'undefined') return;
     window.__canvasCommands = {
@@ -860,6 +1000,8 @@ export function initCanvasCommands() {
         alignSelection: (mode) => alignSelection(mode, window),
         distributeSelection: (axis) => distributeSelection(axis, window),
         applyLayerAction: (action) => applyLayerAction(action, window),
+        groupSelection: () => groupSelection(window),
+        ungroupSelection: () => ungroupSelection(window),
         copyStyles: () => copyStyles(window),
         pasteStyles: () => pasteStyles(window),
         hasCopiedStyles,
@@ -871,6 +1013,7 @@ export function initCanvasCommands() {
         beginAppearanceEdit: () => beginAppearanceEdit(window),
         previewAppearance: (changes) => previewAppearance(changes, window),
         commitAppearanceEdit: () => commitAppearanceEdit(window),
+        deleteSingleShape: (shape) => deleteSingleShape(shape || window.currentShape, window),
         duplicate: (options) => (typeof window.duplicateSelected === 'function' ? window.duplicateSelected(options) : []),
     };
 }

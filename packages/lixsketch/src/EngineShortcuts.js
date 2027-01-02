@@ -22,6 +22,7 @@ import {
     applyLayerAction,
     clearSelection,
     copyStyles,
+    deleteSingleShape,
     editSelectedLabel,
     layerActionForShortcut,
     nudgeDeltaForKey,
@@ -97,6 +98,37 @@ const NON_TEXT_INPUT_TYPES = new Set([
     'radio', 'range', 'reset', 'submit',
 ]);
 
+const CONTROL_SELECTOR = 'button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="option"]';
+
+// The control that got focus from a mouse or touch press, if any. The browser's
+// `:focus-visible` cannot tell: Chrome turns it on at the next key press.
+let pointerControl = null;
+
+const controlOf = (target) => (typeof target?.closest === 'function' ? target.closest(CONTROL_SELECTOR) : null);
+
+/** Track how controls get focus. Returns a cleanup function. */
+export function trackPointerFocus() {
+    const onPointerDown = (e) => { pointerControl = controlOf(e.target); };
+    const onKeyDown = (e) => { if (e.key === 'Tab') pointerControl = null; };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+        document.removeEventListener('pointerdown', onPointerDown, true);
+        document.removeEventListener('keydown', onKeyDown, true);
+        pointerControl = null;
+    };
+}
+
+/**
+ * True when Space should activate the focused control. A toolbar button that
+ * was only clicked does not count, so holding Space still pans after picking
+ * a tool.
+ */
+export function isKeyboardFocusedControl(target) {
+    const control = controlOf(target);
+    return !!control && control !== pointerControl;
+}
+
 export function isTypingTarget(target) {
     if (!target) return false;
     const tag = (target.tagName || '').toLowerCase();
@@ -107,6 +139,24 @@ export function isTypingTarget(target) {
         return !NON_TEXT_INPUT_TYPES.has((target.type || 'text').toLowerCase());
     }
     if (target.isContentEditable) return true;
+    return false;
+}
+
+let modalOpenChecker = null;
+
+/**
+ * Internal bridge used by the React layer so engine shortcuts defer to
+ * active React UI modals without pulling React or Zustand into core code.
+ */
+export function registerModalOpenChecker(fn) {
+    modalOpenChecker = typeof fn === 'function' ? fn : null;
+}
+
+export function isBlockingModalOpen() {
+    if (typeof modalOpenChecker === 'function' && modalOpenChecker()) return true;
+    if (typeof document !== 'undefined' && document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]')) {
+        return true;
+    }
     return false;
 }
 
@@ -181,6 +231,7 @@ export function installEngineShortcuts(engine, options = {}) {
 
         if (isTypingTarget(e.target)) return;
         if (document.querySelector('.text-edit-overlay:not(.hidden)')) return;
+        if (isBlockingModalOpen()) return;
         if (skipWhen && skipWhen(e)) return;
 
         if (isMod) {
@@ -195,39 +246,18 @@ export function installEngineShortcuts(engine, options = {}) {
             }
             if (key === 'g' && !e.shiftKey) {
                 e.preventDefault();
-                try {
-                    const ms = window.multiSelection;
-                    const sel = ms?.selectedShapes;
-                    const targets = sel && sel.size > 1
-                        ? Array.from(sel)
-                        : (window.currentShape ? [window.currentShape] : []);
-                    if (targets.length > 1) {
-                        const newId = `g-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-                        for (const s of targets) s.groupId = newId;
-                        if (typeof ms?.updateControls === 'function') ms.updateControls();
-                        onToast(`Grouped ${targets.length} shapes`, { tone: 'success' });
-                    }
-                } catch (err) { console.warn('[EngineShortcuts] group failed:', err); }
+                const grouped = window.__canvasCommands?.groupSelection();
+                if (grouped) onToast(`Grouped ${grouped} shapes`, { tone: 'success' });
                 return;
             }
             if (key === 'g' && e.shiftKey) {
                 e.preventDefault();
-                try {
-                    const ms = window.multiSelection;
-                    const sel = ms?.selectedShapes;
-                    const targets = sel && sel.size > 0
-                        ? Array.from(sel)
-                        : (window.currentShape ? [window.currentShape] : []);
-                    const groupIds = new Set(targets.map((s) => s.groupId).filter(Boolean));
-                    if (groupIds.size > 0 && Array.isArray(window.shapes)) {
-                        let cleared = 0;
-                        for (const s of window.shapes) {
-                            if (s.groupId && groupIds.has(s.groupId)) { s.groupId = null; cleared++; }
-                        }
-                        if (typeof ms?.updateControls === 'function') ms.updateControls();
-                        onToast(`Ungrouped ${cleared} shapes`, { tone: 'success' });
-                    }
-                } catch (err) { console.warn('[EngineShortcuts] ungroup failed:', err); }
+                const ungrouped = window.__canvasCommands?.ungroupSelection();
+                if (ungrouped) onToast(`Ungrouped ${ungrouped} shapes`, { tone: 'success' });
+                return;
+            }
+            if (key === 'x' && !e.shiftKey && !e.altKey) {
+                if (window.cutSelected?.()) e.preventDefault();
                 return;
             }
             // Ctrl+D = duplicate with a small offset (also blocks the bookmark dialog).
@@ -288,59 +318,7 @@ export function installEngineShortcuts(engine, options = {}) {
             }
 
             if (window.currentShape) {
-                const shape = window.currentShape;
-                const shapes = window.shapes;
-                const isFrame = shape.shapeName === 'frame';
-                const isDiagramFrame = isFrame && !!shape._diagramType;
-
-                // Issue #24 bug #7: regular frame → orphan children +
-                // snapshot for undo (mirrors deleteSelectedShapes).
-                let childSnapshot = null;
-                if (isFrame && !isDiagramFrame) {
-                    childSnapshot = [...(shape.containedShapes || [])];
-                    for (const child of childSnapshot) {
-                        if (!child || child === shape) continue;
-                        const el = child.group || child.element;
-                        if (el) {
-                            if (shape.clipGroup && el.parentNode === shape.clipGroup) {
-                                shape.clipGroup.removeChild(el);
-                            }
-                            if (window.svg && el.parentNode !== window.svg) window.svg.appendChild(el);
-                        }
-                        child.parentFrame = null;
-                        delete child.isBeingMovedByFrame;
-                    }
-                }
-
-                if (shapes) {
-                    const idx = shapes.indexOf(shape);
-                    if (idx !== -1) shapes.splice(idx, 1);
-                }
-                if (typeof window.cleanupAttachments === 'function') {
-                    window.cleanupAttachments(shape);
-                }
-                if (shape.parentFrame && typeof shape.parentFrame.removeShapeFromFrame === 'function') {
-                    shape.parentFrame.removeShapeFromFrame(shape);
-                }
-
-                if (isFrame && !isDiagramFrame) {
-                    shape.containedShapes = [];
-                    if (shape.group && shape.group.parentNode) shape.group.parentNode.removeChild(shape.group);
-                    if (shape.clipGroup && shape.clipGroup.parentNode) shape.clipGroup.parentNode.removeChild(shape.clipGroup);
-                    if (shape.clipPath && shape.clipPath.parentNode) shape.clipPath.parentNode.removeChild(shape.clipPath);
-                } else {
-                    const el = shape.group || shape.element;
-                    if (el && el.parentNode) el.parentNode.removeChild(el);
-                }
-
-                if (typeof window.pushDeleteAction === 'function') {
-                    if (childSnapshot) window.pushDeleteAction(shape, { childSnapshot });
-                    else window.pushDeleteAction(shape);
-                }
-                window.currentShape = null;
-                if (typeof window.disableAllSideBars === 'function') {
-                    window.disableAllSideBars();
-                }
+                deleteSingleShape(window.currentShape, window);
             }
             return;
         }
@@ -369,7 +347,8 @@ export function installEngineShortcuts(engine, options = {}) {
 
     function handleSpaceDown(e) {
         if (e.code !== 'Space' || spaceHeld) return;
-        if (isTypingTarget(e.target)) return;
+        if (isTypingTarget(e.target) || isKeyboardFocusedControl(e.target)) return;
+        if (isBlockingModalOpen()) return;
         if (skipWhen && skipWhen(e)) return;
         e.preventDefault();
         spaceHeld = true;
@@ -406,6 +385,7 @@ export function installEngineShortcuts(engine, options = {}) {
         if (e.ctrlKey || e.metaKey) e.preventDefault();
     }
 
+    const stopTrackingPointerFocus = trackPointerFocus();
     document.addEventListener('keydown', handleKeyDown);
     document.addEventListener('keydown', handleSpaceDown);
     document.addEventListener('keyup', handleKeyUp);
@@ -413,6 +393,7 @@ export function installEngineShortcuts(engine, options = {}) {
     window.addEventListener('blur', handleWindowBlur);
 
     return function uninstall() {
+        stopTrackingPointerFocus();
         document.removeEventListener('keydown', handleKeyDown);
         document.removeEventListener('keydown', handleSpaceDown);
         document.removeEventListener('keyup', handleKeyUp);

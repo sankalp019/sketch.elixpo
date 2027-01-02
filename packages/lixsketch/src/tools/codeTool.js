@@ -2,15 +2,16 @@
 import { getThemeForeground as getThemeStroke } from '../utils/themeColors.js';
 // Code tool event handlers - extracted from writeCode.js
 import {
+    captureGroupPlacement,
     pushCreateAction,
-    pushDeleteActionWithAttachments,
+    discardUnusedBlockActions,
     pushTransformAction,
     pushOptionsChangeAction,
-    pushFrameAttachmentAction,
     setTextReferences,
     updateSelectedElement
 } from '../core/UndoRedo.js';
-import { cleanupAttachments, updateAttachedArrows } from './arrowTool.js';
+import { updateAttachedArrows } from './arrowTool.js';
+import { deleteSingleShape } from '../core/CanvasCommands.js';
 import { registerRotationAnchor } from '../core/ScreenSpaceControls.js';
 
 
@@ -42,6 +43,7 @@ let codeRotationStartTransform = null;
 let initialCodeHandlePosRelGroup = null;
 let initialCodeGroupTx = 0;
 let initialCodeGroupTy = 0;
+let initialCodePlacement = null;
 
 
 // Frame attachment variables for code blocks
@@ -155,11 +157,7 @@ function addCodeBlock(event) {
         shapes.push(codeShape);
     }
     
-    pushCreateAction({
-        type: 'code',
-        element: codeShape,
-        shapeName: 'code'
-    });
+    pushCreateAction(codeShape);
 
     makeCodeEditable(codeElement, gElement);
 }
@@ -581,6 +579,22 @@ function extractTextFromCodeElement(codeElement) {
     return codeContent.replace(/\u00A0/g, ' ').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 }
 
+/** Remove a text or code block whose editor was closed empty, so undo can restore it. */
+function removeEmptyBlock(gElement, contentElement) {
+    // The editor hides the block while it is open.
+    gElement.style.display = 'block';
+
+    const shape = shapes.find(s => s.group === gElement);
+    if (!shape) {
+        gElement.remove();
+        return;
+    }
+    // The element still holds what was there before this edit.
+    const neverFilled = contentElement.textContent === '';
+    deleteSingleShape(shape);
+    if (neverFilled) discardUnusedBlockActions(shape);
+}
+
 // FIXED: Improved renderCodeFromEditor function
 function renderCodeFromEditor(input, codeElement, deleteIfEmpty = false) {
     const editorContainer = input.closest('.svg-code-container');
@@ -617,27 +631,7 @@ function renderCodeFromEditor(input, codeElement, deleteIfEmpty = false) {
     }
 
     if (deleteIfEmpty && code.trim() === "") {
-        // Find the CodeShape wrapper
-        let codeShape = null;
-        if (typeof shapes !== 'undefined' && Array.isArray(shapes)) {
-            codeShape = shapes.find(shape => shape.shapeName === 'code' && shape.group === gElement);
-            if (codeShape) {
-                const idx = shapes.indexOf(codeShape);
-                if (idx !== -1) shapes.splice(idx, 1);
-            }
-        }
-
-        pushDeleteActionWithAttachments({
-            type: 'code',
-            element: codeShape || gElement,
-            shapeName: 'code'
-        });
-
-        if (typeof cleanupAttachments === 'function') {
-            cleanupAttachments(gElement);
-        }
-
-        svg.removeChild(gElement);
+        removeEmptyBlock(gElement, codeElement);
         if (selectedCodeBlock === gElement) {
             selectedCodeBlock = null;
             removeCodeSelectionFeedback();
@@ -830,27 +824,7 @@ function renderCode(input, codeElement, deleteIfEmpty = false) {
     }
 
     if (deleteIfEmpty && code.trim() === "") {
-        // Find the CodeShape wrapper
-        let codeShape = null;
-        if (typeof shapes !== 'undefined' && Array.isArray(shapes)) {
-            codeShape = shapes.find(shape => shape.shapeName === 'code' && shape.group === gElement);
-            if (codeShape) {
-                const idx = shapes.indexOf(codeShape);
-                if (idx !== -1) shapes.splice(idx, 1);
-            }
-        }
-
-        pushDeleteActionWithAttachments({
-            type: 'code',
-            element: codeShape || gElement,
-            shapeName: 'code'
-        });
-
-        if (typeof cleanupAttachments === 'function') {
-            cleanupAttachments(gElement);
-        }
-
-        svg.removeChild(gElement);
+        removeEmptyBlock(gElement, codeElement);
         if (selectedCodeBlock === gElement) {
             selectedCodeBlock = null;
             removeCodeSelectionFeedback();
@@ -1192,6 +1166,7 @@ function startCodeRotation(event) {
 
     const currentTransform = selectedCodeBlock.transform.baseVal.consolidate();
     codeRotationStartTransform = currentTransform ? currentTransform.matrix : svg.createSVGMatrix();
+    initialCodePlacement = captureGroupPlacement(selectedCodeBlock);
 
     svg.style.cursor = 'grabbing';
 
@@ -1274,6 +1249,9 @@ function startCodeDrag(event) {
 
     codeDragOffsetX = startCodePoint.x - initialTranslateX;
     codeDragOffsetY = startCodePoint.y - initialTranslateY;
+    initialCodeGroupTx = initialTranslateX;
+    initialCodeGroupTy = initialTranslateY;
+    initialCodePlacement = captureGroupPlacement(selectedCodeBlock);
 
     // Find the CodeShape wrapper for frame functionality
     let codeShape = null;
@@ -1322,6 +1300,7 @@ function startCodeResize(event, anchor) {
     const currentTransform = selectedCodeBlock.transform.baseVal.consolidate();
     initialCodeGroupTx = currentTransform ? currentTransform.matrix.e : 0;
     initialCodeGroupTy = currentTransform ? currentTransform.matrix.f : 0;
+    initialCodePlacement = captureGroupPlacement(selectedCodeBlock);
 
     const padding = 3;
     const startX = startCodeBBox.x - padding;
@@ -1576,8 +1555,10 @@ const handleCodeMouseUp = (event) => {
             const finalTranslateX = currentTransform.matrix.e;
             const finalTranslateY = currentTransform.matrix.f;
 
-            const initialX = parseFloat(selectedCodeBlock.getAttribute("data-x")) || 0;
-            const initialY = parseFloat(selectedCodeBlock.getAttribute("data-y")) || 0;
+            const initialX = initialCodeGroupTx;
+            const initialY = initialCodeGroupTy;
+            selectedCodeBlock.setAttribute("data-x", finalTranslateX);
+            selectedCodeBlock.setAttribute("data-y", finalTranslateY);
 
             // Find the CodeShape wrapper for frame tracking
             let codeShape = null;
@@ -1590,13 +1571,16 @@ const handleCodeMouseUp = (event) => {
                 x: initialX,
                 y: initialY,
                 rotation: extractRotationFromTransform(selectedCodeBlock) || 0,
+                placement: initialCodePlacement,
                 parentFrame: draggedCodeInitialFrame
             };
             const newPosWithFrame = {
                 x: finalTranslateX,
                 y: finalTranslateY,
                 rotation: extractRotationFromTransform(selectedCodeBlock) || 0,
-                parentFrame: codeShape ? codeShape.parentFrame : null
+                placement: captureGroupPlacement(selectedCodeBlock),
+                // The frame it ends up in below, not the one it still belongs to.
+                parentFrame: hoveredCodeFrame || null
             };
 
             const stateChanged = initialX !== finalTranslateX || initialY !== finalTranslateY;
@@ -1629,20 +1613,11 @@ const handleCodeMouseUp = (event) => {
                     if (finalFrame) {
                         finalFrame.addShapeToFrame(codeShape);
                     }
-                    
-                    // Track the frame change for undo
-                    if (frameChanged) {
-                        pushFrameAttachmentAction(finalFrame || draggedCodeInitialFrame, codeShape, 
-                            finalFrame ? 'attach' : 'detach', draggedCodeInitialFrame);
-                    }
                 } else if (draggedCodeInitialFrame) {
                     // Shape stayed in same frame, restore clipping
                     draggedCodeInitialFrame.restoreToFrame(codeShape);
                 }
             }
-
-            selectedCodeBlock.setAttribute("data-x", finalTranslateX);
-            selectedCodeBlock.setAttribute("data-y", finalTranslateY);
         }
 
         draggedCodeInitialFrame = null;
@@ -1657,6 +1632,8 @@ const handleCodeMouseUp = (event) => {
             if (currentTransform && initialFontSize !== parseFloat(finalFontSize)) {
                 const finalTranslateX = currentTransform.matrix.e;
                 const finalTranslateY = currentTransform.matrix.f;
+                selectedCodeBlock.setAttribute("data-x", finalTranslateX);
+                selectedCodeBlock.setAttribute("data-y", finalTranslateY);
 
                 pushTransformAction(
                     {
@@ -1667,19 +1644,16 @@ const handleCodeMouseUp = (event) => {
                     {
                         x: initialCodeGroupTx,
                         y: initialCodeGroupTy,
-                        fontSize: initialFontSize,
+                        placement: initialCodePlacement,
                         rotation: extractRotationFromTransform(selectedCodeBlock) || 0
                     },
                     {
                         x: finalTranslateX,
                         y: finalTranslateY,
-                        fontSize: parseFloat(finalFontSize),
+                        placement: captureGroupPlacement(selectedCodeBlock),
                         rotation: extractRotationFromTransform(selectedCodeBlock) || 0
                     }
                 );
-
-                selectedCodeBlock.setAttribute("data-x", finalTranslateX);
-                selectedCodeBlock.setAttribute("data-y", finalTranslateY);
             }
 
             clearTimeout(selectedCodeBlock.updateFeedbackTimeout);
@@ -1701,11 +1675,13 @@ const handleCodeMouseUp = (event) => {
                     {
                         x: codeRotationStartTransform.e,
                         y: codeRotationStartTransform.f,
+                        placement: initialCodePlacement,
                         rotation: initialRotation
                     },
                     {
                         x: currentTransform.matrix.e,
                         y: currentTransform.matrix.f,
+                        placement: captureGroupPlacement(selectedCodeBlock),
                         rotation: finalRotation
                     }
                 );
@@ -1745,6 +1721,7 @@ const handleCodeMouseUp = (event) => {
     initialCodeHandlePosRelGroup = null;
     initialCodeGroupTx = 0;
     initialCodeGroupTy = 0;
+    initialCodePlacement = null;
     codeRotationStartAngle = 0;
     codeRotationStartTransform = null;
 
@@ -2095,6 +2072,7 @@ export {
     handleCodeMouseUp,
     addCodeBlock,
     wrapCodeElement,
+    removeEmptyBlock,
     selectCodeBlock,
     deselectCodeBlock,
     makeCodeEditable,

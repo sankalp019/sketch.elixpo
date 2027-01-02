@@ -106,6 +106,7 @@ vi.mock('../../src/shapes/Frame.js', () => ({
       if (!this.containedShapes.includes(shape)) this.containedShapes.push(shape)
       shape.parentFrame = this
       this.clipGroup.appendChild(shape.group || shape.element)
+      if (shape.shapeName === 'frame') this.clipGroup.appendChild(shape.clipGroup)
     }
     draw() {}
     updateClipPath() {}
@@ -133,6 +134,7 @@ vi.mock('../../src/core/UndoRedo.js', () => ({
   pushCanvasResetAction: vi.fn(),
 }))
 
+const { clearUndoHistory } = await import('../../src/core/UndoRedo.js')
 const serializer = await import('../../src/core/SceneSerializer.js')
 
 function fixture(name) {
@@ -250,6 +252,66 @@ describe('SceneSerializer', () => {
       cloudinaryId: 'asset-1',
       storageProvider: 'personal_cloudinary',
     })
+  })
+
+  it('restores SVG stacking for interleaved top-level frames and shapes after reload', () => {
+    const rectangle = shapeID => ({ type: 'rectangle', shapeID, x: 0, y: 0, width: 100, height: 100, options: {} })
+    const frame = (shapeID, containedShapeIDs = []) => ({
+      type: 'frame', shapeID, x: 50, y: 50, width: 200, height: 200,
+      fillStyle: 'solid', fillColor: '#ffffff', containedShapeIDs, options: {},
+    })
+    const scene = {
+      format: 'lixsketch', version: 1, name: 'Stacking', shapes: [
+        rectangle('back'), frame('first', ['child']), rectangle('middle'),
+        rectangle('child'), frame('second'), rectangle('front'),
+      ],
+    }
+    const defs = makeNode('defs')
+    const grid = makeNode('rect')
+    window.svg.appendChild(defs)
+    window.svg.appendChild(grid)
+
+    const expectStacking = () => {
+      const [back, first, middle, child, second, front] = window.shapes
+      expect(window.shapes.map(shape => shape.shapeID)).toEqual(scene.shapes.map(shape => shape.shapeID))
+      expect(window.svg.children).toEqual([
+        defs, grid, back.group, first.group, first.clipGroup,
+        middle.group, second.group, second.clipGroup, front.group,
+      ])
+      expect(first.clipGroup.children).toEqual([child.group])
+      expect(child.parentFrame).toBe(first)
+    }
+
+    expect(serializer.loadScene(scene)).toBe(true)
+    expectStacking()
+    expect(serializer.loadScene(serializer.saveScene('Stacking'))).toBe(true)
+    expectStacking()
+  })
+
+  it.each([true, false])('restores sibling order within nested frames (parent first: %s)', parentFirst => {
+    const rectangle = shapeID => ({ type: 'rectangle', shapeID, x: 10, y: 10, width: 50, height: 50, options: {} })
+    const frame = (shapeID, containedShapeIDs) => ({
+      type: 'frame', shapeID, x: 0, y: 0, width: 200, height: 200, containedShapeIDs, options: {},
+    })
+    const outer = frame('outer', ['after', 'inner', 'before'])
+    const inner = frame('inner', ['inner-front', 'inner-back'])
+    const scene = {
+      format: 'lixsketch', version: 1, name: 'Nested stacking', shapes: [
+        ...(parentFirst ? [outer] : []), rectangle('before'), inner,
+        rectangle('inner-back'), rectangle('after'), rectangle('inner-front'),
+        ...(!parentFirst ? [outer] : []),
+      ],
+    }
+
+    expect(serializer.loadScene(scene)).toBe(true)
+    const byId = Object.fromEntries(window.shapes.map(shape => [shape.shapeID, shape]))
+    expect(window.svg.children).toEqual([byId.outer.group, byId.outer.clipGroup])
+    expect(byId.outer.clipGroup.children).toEqual([
+      byId.before.group, byId.inner.group, byId.inner.clipGroup, byId.after.group,
+    ])
+    expect(byId.inner.clipGroup.children).toEqual([byId['inner-back'].group, byId['inner-front'].group])
+    expect(byId.inner.parentFrame).toBe(byId.outer)
+    expect(byId['inner-front'].parentFrame).toBe(byId.inner)
   })
 
   it('round-trips opacity and round edges, omitting defaults', () => {
@@ -371,14 +433,108 @@ describe('SceneSerializer', () => {
     })
   })
 
-  it('rejects invalid and corrupted scene data without changing the canvas', () => {
+  it('rejects invalid and corrupted scene data without changing the canvas', async () => {
     const existing = new BasicShape('rectangle', { x: 1, y: 2, width: 3, height: 4 })
     window.shapes.push(existing)
+    const existingSvgChildren = [...window.svg.children]
+    const existingSessionID = serializer.getSessionID()
+
+    for (const version of ['unknown', '1', 1.5, null, 0, -1, 2]) {
+      expect(serializer.validateScene({ format: 'lixsketch', version, shapes: [] })).toMatchObject({
+        valid: false,
+        error: `Unsupported version: ${version}`,
+      })
+    }
+    expect(serializer.validateScene({ format: 'lixsketch', shapes: [] })).toMatchObject({
+      valid: false,
+      error: 'Unsupported version: undefined',
+    })
+    expect(serializer.validateScene({ format: 'lixsketch', version: 1, shapes: [] })).toMatchObject({
+      valid: true,
+      shapeCount: 0,
+    })
 
     expect(serializer.validateScene(fixture('corrupt-scene.json')).valid).toBe(false)
     expect(serializer.loadScene(fixture('corrupt-scene.json'))).toBe(false)
     expect(serializer.loadScene({ format: 'lixsketch', version: 1, shapes: [null] })).toBe(false)
+
+    const invalidVersionFile = {
+      name: 'invalid-version.lixjson',
+      arrayBuffer: async () => new TextEncoder().encode(JSON.stringify({
+        format: 'lixsketch', version: 'unknown', shapes: [],
+      })).buffer,
+    }
+    const result = await serializer.openSceneFile(invalidVersionFile)
+    expect(result).toMatchObject({ success: false, error: 'Unsupported version: unknown' })
     expect(window.shapes).toEqual([existing])
+    expect(window.svg.children).toEqual(existingSvgChildren)
+    expect(serializer.getSessionID()).toBe(existingSessionID)
+  })
+
+  it.each([
+    ['two regular shapes', [
+      { type: 'rectangle', shapeID: 'duplicate-id', x: 0, y: 0, width: 10, height: 10, options: {} },
+      { type: 'circle', shapeID: 'duplicate-id', x: 20, y: 20, rx: 5, ry: 5, options: {} },
+    ]],
+    ['a frame and a regular shape', [
+      { type: 'frame', shapeID: 'duplicate-id', x: 0, y: 0, width: 100, height: 100, options: {} },
+      { type: 'rectangle', shapeID: 'duplicate-id', x: 10, y: 10, width: 10, height: 10, options: {} },
+    ]],
+  ])('rejects duplicate IDs in %s without changing the existing scene', async (_description, shapes) => {
+    const existing = new BasicShape('rectangle', { x: 1, y: 2, width: 3, height: 4 })
+    existing.shapeID = 'existing-shape'
+    window.shapes.push(existing)
+    const existingSvgChildren = [...window.svg.children]
+    const existingSessionID = serializer.getSessionID()
+    const file = {
+      name: 'duplicate-ids.json',
+      arrayBuffer: async () => new TextEncoder().encode(JSON.stringify({
+        format: 'lixsketch', version: 1, shapes,
+      })).buffer,
+    }
+
+    const result = await serializer.openSceneFile(file)
+
+    expect(result).toMatchObject({
+      success: false,
+      error: 'Duplicate shape ID "duplicate-id" at index 1',
+    })
+    expect(window.shapes).toEqual([existing])
+    expect(window.svg.children).toEqual(existingSvgChildren)
+    expect(serializer.getSessionID()).toBe(existingSessionID)
+  })
+
+  it('imports scenes with unique shape IDs through openSceneFile', async () => {
+    const file = {
+      name: 'unique-ids.json',
+      arrayBuffer: async () => new TextEncoder().encode(JSON.stringify({
+        format: 'lixsketch',
+        version: 1,
+        shapes: [
+          { type: 'rectangle', shapeID: 'rectangle-1', x: 0, y: 0, width: 10, height: 10, options: {} },
+          { type: 'circle', shapeID: 'circle-1', x: 20, y: 20, rx: 5, ry: 5, options: {} },
+        ],
+      })).buffer,
+    }
+
+    const result = await serializer.openSceneFile(file)
+
+    expect(result).toMatchObject({ success: true, kind: 'json', validation: { valid: true, shapeCount: 2 } })
+    expect(window.shapes.map(shape => shape.shapeID)).toEqual(['rectangle-1', 'circle-1'])
+  })
+
+  it('clears the undo history when a file replaces the canvas, but not when opening fails (#447)', async () => {
+    const file = (scene) => ({
+      name: 'scene.lixjson',
+      arrayBuffer: async () => new TextEncoder().encode(JSON.stringify(scene)).buffer,
+    })
+    clearUndoHistory.mockClear()
+
+    expect((await serializer.openSceneFile(file({ format: 'lixsketch', version: 'bad', shapes: [] }))).success).toBe(false)
+    expect(clearUndoHistory).not.toHaveBeenCalled()
+
+    expect((await serializer.openSceneFile(file({ format: 'lixsketch', version: 1, shapes: [] }))).success).toBe(true)
+    expect(clearUndoHistory).toHaveBeenCalledTimes(1)
   })
 
   it('creates, serializes and binds single shapes for incremental collaboration', () => {
@@ -401,5 +557,72 @@ describe('SceneSerializer', () => {
     expect(arrow.startAttachment).toBe(rect)
     serializer.setArrowBinding(arrow, true, null)
     expect(arrow.startAttachment).toBe(null)
+  })
+
+  it('synchronizes Zustand store and zoomPercentSpan when loadScene restores zoom', () => {
+    const setZoom = vi.fn()
+    const zoomPercentSpan = { innerText: '100%' }
+    window.__sketchStoreApi = {
+      setZoom,
+      getState: () => ({ activeTool: 'select' }),
+    }
+    window.zoomPercentSpan = zoomPercentSpan
+
+    const scene = {
+      format: 'lixsketch',
+      version: 1,
+      name: 'Zoomed scene',
+      viewport: { x: 10, y: 20, width: 640, height: 360 },
+      zoom: 1.75,
+      shapes: [],
+    }
+
+    expect(serializer.loadScene(scene)).toBe(true)
+    expect(window.currentZoom).toBe(1.75)
+    expect(window.currentViewBox).toEqual(scene.viewport)
+    expect(setZoom).toHaveBeenCalledTimes(1)
+    expect(setZoom).toHaveBeenCalledWith(1.75)
+    expect(zoomPercentSpan.innerText).toBe('175%')
+  })
+
+  it('does not overwrite local zoom or store when preserveViewport is true or zoom is missing/invalid', () => {
+    const setZoom = vi.fn()
+    const zoomPercentSpan = { innerText: '150%' }
+    window.__sketchStoreApi = {
+      setZoom,
+      getState: () => ({ activeTool: 'select' }),
+    }
+    window.zoomPercentSpan = zoomPercentSpan
+    window.currentZoom = 1.5
+    const initialViewBox = { x: 4, y: 8, width: 900, height: 600 }
+    window.currentViewBox = { ...initialViewBox }
+
+    expect(serializer.loadScene({
+      format: 'lixsketch',
+      version: 1,
+      name: 'Peer update',
+      viewport: { x: 100, y: 200, width: 500, height: 300 },
+      zoom: 2.5,
+      shapes: [],
+    }, { preserveViewport: true })).toBe(true)
+
+    expect(window.currentZoom).toBe(1.5)
+    expect(window.currentViewBox).toEqual(initialViewBox)
+    expect(setZoom).not.toHaveBeenCalled()
+    expect(zoomPercentSpan.innerText).toBe('150%')
+
+    for (const invalidZoom of [undefined, null, 0, -1, Number.NaN]) {
+      expect(serializer.loadScene({
+        format: 'lixsketch',
+        version: 1,
+        name: 'No zoom',
+        zoom: invalidZoom,
+        shapes: [],
+      })).toBe(true)
+    }
+
+    expect(window.currentZoom).toBe(1.5)
+    expect(setZoom).not.toHaveBeenCalled()
+    expect(zoomPercentSpan.innerText).toBe('150%')
   })
 })

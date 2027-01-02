@@ -1,3 +1,4 @@
+import { parseSafeSvgChildren } from './SafeMarkup.js'
 /* eslint-disable */
 /**
  * LixScript — Programmatic diagram DSL for LixSketch
@@ -18,6 +19,13 @@ const NS = 'http://www.w3.org/2000/svg'
 // ============================================================
 
 /**
+ * Remove a trailing // comment, but keep // inside quotes and links.
+ */
+function stripComment(line) {
+  return line.match(/^(?:"[^"]*"|(?<!\w)'[^']*'|(?<=[^\s"'{}])\/\/|(?!\/\/).)*/)[0]
+}
+
+/**
  * Tokenize a LixScript source string into a flat list of tokens.
  * Each token: { type, value, line }
  */
@@ -30,9 +38,7 @@ function tokenize(source) {
     const lineNum = i + 1
 
     // Strip comments
-    const commentIdx = raw.indexOf('//')
-    const line = commentIdx !== -1 ? raw.slice(0, commentIdx) : raw
-    const trimmed = line.trim()
+    const trimmed = stripComment(raw).trim()
     if (!trimmed) continue
 
     tokens.push({ type: 'LINE', value: trimmed, line: lineNum })
@@ -87,8 +93,9 @@ export function parseLixScript(source) {
         const [, type, id, rest] = shapeMatch
         const shape = parseShapeDeclaration(type, id, rest, lineNum, errors, variables)
 
-        // Check for property block { ... }
-        if (rest.includes('{') && !rest.includes('}')) {
+        // Check for block delimiters outside quoted property values.
+        const block = findPropertyBlock(rest)
+        if (block.start !== -1 && block.end === -1) {
           // Multi-line property block — consume lines until closing }
           i++
           const props = []
@@ -98,13 +105,10 @@ export function parseLixScript(source) {
           }
           if (i < tokens.length) i++ // skip closing }
           parseProperties(shape, props, variables, errors)
-        } else if (rest.includes('{') && rest.includes('}')) {
+        } else if (block.start !== -1) {
           // Inline property block
-          const blockMatch = rest.match(/\{([^}]*)\}/)
-          if (blockMatch) {
-            const props = blockMatch[1].split(/[,;]/).map(s => s.trim()).filter(Boolean)
-            parseProperties(shape, props, variables, errors)
-          }
+          const props = splitInlineProperties(rest.slice(block.start + 1, block.end))
+          parseProperties(shape, props, variables, errors)
           i++ // advance past this single line
         } else {
           // No property block
@@ -126,6 +130,32 @@ export function parseLixScript(source) {
   return { variables, shapes, errors }
 }
 
+/** Find property-block braces without treating quoted or escaped text as delimiters. */
+function findPropertyBlock(source) {
+  let start = -1
+  let quote = null
+
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]
+    if (quote) {
+      if (ch === '\\') i++
+      else if (ch === quote) quote = null
+      continue
+    }
+
+    // Match the quote rules used by splitInlineProperties, including don't-style words.
+    if (ch === '"' || (ch === "'" && (i === 0 || !/\w/.test(source[i - 1])))) {
+      quote = ch
+    } else if (ch === '{' && start === -1) {
+      start = i
+    } else if (ch === '}' && start !== -1) {
+      return { start, end: i }
+    }
+  }
+
+  return { start, end: -1 }
+}
+
 /**
  * Parse the declaration part (after type and id) of a shape.
  */
@@ -138,26 +168,26 @@ function parseShapeDeclaration(type, id, rest, lineNum, errors, variables) {
     // from X, Y to X, Y
     const connMatch = rest.match(/from\s+(.+?)\s+to\s+(.+?)(?:\s*\{|$)/)
     if (connMatch) {
-      shape.from = parsePointOrRef(connMatch[1].trim(), variables)
-      shape.to = parsePointOrRef(connMatch[2].trim(), variables)
+      shape.from = parsePointOrRef(connMatch[1].trim(), variables, lineNum, errors)
+      shape.to = parsePointOrRef(connMatch[2].trim(), variables, lineNum, errors)
     } else {
       errors.push({ line: lineNum, message: `${type} requires 'from ... to ...' syntax` })
     }
   } else {
     // at X, Y
-    const atMatch = rest.match(/at\s+([\w$.+\-*\s]+?),\s*([\w$.+\-*\s]+?)(?:\s+size|\s*\{|$)/)
+    const atMatch = rest.match(/at\s+([\w$.+\-*/()\s]+?),\s*([\w$.+\-*/()\s]+?)(?:\s+size|\s*\{|$)/)
     if (atMatch) {
-      shape.x = parseExpr(atMatch[1].trim(), variables)
-      shape.y = parseExpr(atMatch[2].trim(), variables)
+      shape.x = parseExpr(atMatch[1].trim(), variables, lineNum, errors)
+      shape.y = parseExpr(atMatch[2].trim(), variables, lineNum, errors)
     } else if (type !== 'frame') {
       errors.push({ line: lineNum, message: `${type} requires 'at X, Y' syntax` })
     }
 
     // size WxH
-    const sizeMatch = rest.match(/size\s+([\w$.+\-*]+)\s*x\s*([\w$.+\-*]+)/)
+    const sizeMatch = rest.match(/size\s+([\w$.+\-*/()]+)\s*x\s*([\w$.+\-*/()]+)/)
     if (sizeMatch) {
-      shape.width = parseExpr(sizeMatch[1].trim(), variables)
-      shape.height = parseExpr(sizeMatch[2].trim(), variables)
+      shape.width = parseExpr(sizeMatch[1].trim(), variables, lineNum, errors)
+      shape.height = parseExpr(sizeMatch[2].trim(), variables, lineNum, errors)
     }
   }
 
@@ -168,7 +198,7 @@ function parseShapeDeclaration(type, id, rest, lineNum, errors, variables) {
  * Parse a point reference — either a coordinate pair "X, Y" or
  * a shape reference "shapeId.side" or "shapeId.side + offset"
  */
-function parsePointOrRef(str, variables) {
+function parsePointOrRef(str, variables, lineNum, errors) {
   // shapeId.side [+/- offset]
   const refMatch = str.match(/^(\w+)\.(\w+)(?:\s*([+-])\s*([\d.]+))?$/)
   if (refMatch) {
@@ -179,50 +209,212 @@ function parsePointOrRef(str, variables) {
     }
   }
 
-  // X, Y coordinate pair
-  const coordMatch = str.match(/^([\d.]+)\s*,?\s*([\d.]+)$/)
-  if (coordMatch) {
-    return { x: parseFloat(coordMatch[1]), y: parseFloat(coordMatch[2]) }
-  }
-
   // Just a shape reference (center)
   if (/^\w+$/.test(str)) {
     return { ref: str, side: 'center', offset: 0 }
   }
 
+  // X, Y coordinate pair — evaluate both parts via parseExpr
+  if (str.includes(',')) {
+    const parts = str.split(',').map((part) => part.trim())
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+      errors?.push({ line: lineNum, message: `Invalid point coordinates: ${str}` })
+      return { x: 0, y: 0 }
+    }
+    return {
+      x: parseExpr(parts[0], variables, lineNum, errors),
+      y: parseExpr(parts[1], variables, lineNum, errors),
+    }
+  }
+
+  errors?.push({ line: lineNum, message: `Invalid point or reference: ${str}` })
   return { x: 0, y: 0 }
 }
 
 /**
- * Parse a numeric expression, resolving variables.
- * Supports: numbers, $var, shapeId.prop, simple +/- arithmetic
+ * Evaluate a simple arithmetic expression (+, -, *, /, unary +/-, parentheses)
+ * without using eval or Function.
  */
-function parseExpr(str, variables) {
-  // Replace $variables
-  let resolved = str.replace(/\$(\w+)/g, (_, name) => {
-    return variables[name] !== undefined ? variables[name] : '0'
-  })
-
-  // If it's a simple number, return it
-  const num = parseFloat(resolved)
-  if (!isNaN(num) && String(num) === resolved.trim()) {
-    return num
+function evaluateArithmetic(expr) {
+  const tokens = []
+  let i = 0
+  while (i < expr.length) {
+    const ch = expr[i]
+    if (/\s/.test(ch)) {
+      i++
+      continue
+    }
+    if (ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '(' || ch === ')') {
+      tokens.push(ch)
+      i++
+      continue
+    }
+    if (/\d/.test(ch) || ch === '.') {
+      const start = i
+      let dots = 0
+      while (i < expr.length && (/\d/.test(expr[i]) || expr[i] === '.')) {
+        if (expr[i] === '.') dots++
+        i++
+      }
+      const raw = expr.slice(start, i)
+      const val = Number(raw)
+      if (dots > 1 || raw === '.' || Number.isNaN(val)) {
+        throw new Error(`Invalid number "${raw}"`)
+      }
+      tokens.push(val)
+      continue
+    }
+    throw new Error(`Unexpected token "${ch}"`)
   }
 
-  // If it contains a shape reference like shapeId.prop, return as deferred
-  if (/\w+\.\w+/.test(resolved)) {
+  if (tokens.length === 0) {
+    throw new Error('Empty expression')
+  }
+
+  let pos = 0
+  const peek = () => tokens[pos]
+  const consume = () => tokens[pos++]
+
+  function parseAddSub() {
+    let left = parseMulDiv()
+    while (peek() === '+' || peek() === '-') {
+      const op = consume()
+      const right = parseMulDiv()
+      left = op === '+' ? left + right : left - right
+    }
+    return left
+  }
+
+  function parseMulDiv() {
+    let left = parseUnary()
+    while (peek() === '*' || peek() === '/') {
+      const op = consume()
+      const right = parseUnary()
+      if (op === '/' && right === 0) {
+        throw new Error('Division by zero')
+      }
+      left = op === '*' ? left * right : left / right
+    }
+    return left
+  }
+
+  function parseUnary() {
+    if (peek() === '-') {
+      consume()
+      return -parseUnary()
+    }
+    if (peek() === '+') {
+      consume()
+      return parseUnary()
+    }
+    return parsePrimary()
+  }
+
+  function parsePrimary() {
+    const tok = peek()
+    if (typeof tok === 'number') {
+      consume()
+      return tok
+    }
+    if (tok === '(') {
+      consume()
+      const val = parseAddSub()
+      if (peek() !== ')') {
+        throw new Error('Unclosed parenthesis')
+      }
+      consume()
+      return val
+    }
+    throw new Error(`Unexpected token "${tok ?? 'end of expression'}"`)
+  }
+
+  const value = parseAddSub()
+  if (pos !== tokens.length) {
+    throw new Error(`Unexpected token "${tokens[pos]}"`)
+  }
+  if (!Number.isFinite(value)) {
+    throw new Error('Expression did not evaluate to a finite number')
+  }
+  return value
+}
+
+/**
+ * Parse a numeric expression, resolving variables.
+ * Supports: numbers, $var, shapeId.prop, and +, -, *, / arithmetic with parentheses.
+ */
+function parseExpr(str, variables, lineNum, errors) {
+  let hasUndefinedVar = false
+  const resolved = str.replace(/\$(\w+)/g, (_, name) => {
+    if (variables[name] !== undefined) {
+      return variables[name]
+    }
+    errors?.push({ line: lineNum, message: `Undefined variable: $${name}` })
+    hasUndefinedVar = true
+    return '0'
+  })
+
+  if (hasUndefinedVar) {
+    return 0
+  }
+
+  // If it contains a shape reference like shapeId.prop (not a decimal number), return as deferred
+  if (/[A-Za-z_]\w*\.[A-Za-z_]\w*/.test(resolved)) {
     return { expr: resolved }
   }
 
-  // Try simple arithmetic (A + B, A - B)
-  const arithMatch = resolved.match(/^([\d.]+)\s*([+-])\s*([\d.]+)$/)
-  if (arithMatch) {
-    const a = parseFloat(arithMatch[1])
-    const b = parseFloat(arithMatch[3])
-    return arithMatch[2] === '+' ? a + b : a - b
+  try {
+    return evaluateArithmetic(resolved.trim())
+  } catch (err) {
+    errors?.push({
+      line: lineNum,
+      message: `Invalid numeric expression "${str}": ${err.message}`,
+    })
+    return 0
+  }
+}
+
+/**
+ * Split an inline property block on commas or semicolons outside quotes and parentheses.
+ */
+function splitInlineProperties(block) {
+  const props = []
+  let current = ''
+  let quote = null
+  let parenDepth = 0
+
+  for (let i = 0; i < block.length; i++) {
+    const ch = block[i]
+    if (quote) {
+      current += ch
+      if (ch === '\\' && i + 1 < block.length) {
+        current += block[++i]
+      } else if (ch === quote) {
+        quote = null
+      }
+      continue
+    }
+
+    if (ch === '"' || (ch === "'" && (i === 0 || !/\w/.test(block[i - 1])))) {
+      quote = ch
+      current += ch
+    } else if (ch === '(') {
+      parenDepth++
+      current += ch
+    } else if (ch === ')') {
+      if (parenDepth > 0) parenDepth--
+      current += ch
+    } else if ((ch === ',' || ch === ';') && parenDepth === 0) {
+      const trimmed = current.trim()
+      if (trimmed) props.push(trimmed)
+      current = ''
+    } else {
+      current += ch
+    }
   }
 
-  return isNaN(num) ? 0 : num
+  const trimmed = current.trim()
+  if (trimmed) props.push(trimmed)
+  return props
 }
 
 /**
@@ -243,8 +435,8 @@ function parseProperties(shape, lines, variables, errors) {
     }
 
     // Resolve variables
-    value = value.replace(/\$(\w+)/g, (_, name) => {
-      return variables[name] !== undefined ? variables[name] : value
+    value = value.replace(/\$(\w+)/g, (match, name) => {
+      return variables[name] !== undefined ? variables[name] : match
     })
 
     // Parse numeric values
@@ -265,18 +457,84 @@ function parseProperties(shape, lines, variables, errors) {
 // RESOLVER — resolve deferred expressions & shape references
 // ============================================================
 
-export function resolveShapeRefs(shapes) {
+function isDeferredExpr(val) {
+  return Boolean(val && typeof val === 'object' && typeof val.expr === 'string')
+}
+
+function getShapePropValue(shape, prop) {
+  switch (prop) {
+    case 'x': return shape.x || 0
+    case 'y': return shape.y || 0
+    case 'right': return (shape.x || 0) + (shape.width || 0)
+    case 'left': return shape.x || 0
+    case 'top': return shape.y || 0
+    case 'bottom': return (shape.y || 0) + (shape.height || 0)
+    case 'centerX': return (shape.x || 0) + (shape.width || 0) / 2
+    case 'centerY': return (shape.y || 0) + (shape.height || 0) / 2
+    case 'width': return shape.width || 0
+    case 'height': return shape.height || 0
+    default: return NaN
+  }
+}
+
+function evaluateRefExpr(expr, shapeMap) {
+  let refError = null
+  const substituted = expr.replace(/([A-Za-z_]\w*)\.([A-Za-z_]\w*)/g, (_, ref, prop) => {
+    const shape = shapeMap.get(ref)
+    if (!shape) {
+      if (!refError) refError = `Unresolved shape reference "${ref}.${prop}"`
+      return 'NaN'
+    }
+    const val = getShapePropValue(shape, prop)
+    if (Number.isNaN(val)) {
+      if (!refError) refError = `Unknown property "${prop}" on shape "${ref}"`
+      return 'NaN'
+    }
+    return String(val)
+  })
+
+  if (refError) {
+    return { value: NaN, error: refError }
+  }
+
+  try {
+    return { value: evaluateArithmetic(substituted.trim()), error: null }
+  } catch (err) {
+    return { value: NaN, error: err.message }
+  }
+}
+
+export function resolveShapeRefs(shapes, errors = null) {
   const shapeMap = new Map()
+  const lastErrors = new Map()
+
+  const fields = []
+  for (const s of shapes) {
+    fields.push([s, 'x', s])
+    fields.push([s, 'y', s])
+    fields.push([s, 'width', s])
+    fields.push([s, 'height', s])
+    if (s.from && typeof s.from === 'object') {
+      fields.push([s.from, 'x', s])
+      fields.push([s.from, 'y', s])
+    }
+    if (s.to && typeof s.to === 'object') {
+      fields.push([s.to, 'x', s])
+      fields.push([s.to, 'y', s])
+    }
+  }
 
   // Iteratively resolve deferred expressions until no more progress
   // This handles chained references like: A(absolute) → B(refs A) → C(refs B) → D(refs C)
-  const MAX_PASSES = 10
+  const MAX_PASSES = Math.max(10, shapes.length + 1)
   for (let pass = 0; pass < MAX_PASSES; pass++) {
     let progress = false
 
-    // Collect all shapes with known (numeric) positions
+    // Collect all shapes whose own geometry is fully numeric
     for (const s of shapes) {
-      if (typeof s.x === 'number' && typeof s.y === 'number' && !shapeMap.has(s.id)) {
+      const hasNumericPos = typeof s.x === 'number' && typeof s.y === 'number'
+      const hasResolvedSize = !isDeferredExpr(s.width) && !isDeferredExpr(s.height)
+      if (hasNumericPos && hasResolvedSize && !shapeMap.has(s.id)) {
         shapeMap.set(s.id, s)
         progress = true
       }
@@ -284,63 +542,36 @@ export function resolveShapeRefs(shapes) {
 
     // Try to resolve any remaining deferred expressions
     let anyUnresolved = false
-    for (const s of shapes) {
-      if (s.x && typeof s.x === 'object' && s.x.expr) {
-        const resolved = resolveExpr(s.x.expr, shapeMap)
-        if (typeof resolved === 'number' && !isNaN(resolved)) {
-          s.x = resolved
-          progress = true
-        } else {
-          anyUnresolved = true
-        }
-      }
-      if (s.y && typeof s.y === 'object' && s.y.expr) {
-        const resolved = resolveExpr(s.y.expr, shapeMap)
-        if (typeof resolved === 'number' && !isNaN(resolved)) {
-          s.y = resolved
-          progress = true
-        } else {
-          anyUnresolved = true
-        }
+    for (const [owner, key, shape] of fields) {
+      if (!isDeferredExpr(owner[key])) continue
+      const expr = owner[key].expr
+      const errorKey = `${shape.id || shape.type}:${key}:${expr}`
+      const { value, error } = evaluateRefExpr(expr, shapeMap)
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        owner[key] = value
+        lastErrors.delete(errorKey)
+        progress = true
+      } else {
+        lastErrors.set(errorKey, error)
+        anyUnresolved = true
       }
     }
 
     if (!anyUnresolved || !progress) break
   }
 
-  // Final fallback: force-resolve any remaining deferred expressions to 0
-  for (const s of shapes) {
-    if (s.x && typeof s.x === 'object' && s.x.expr) s.x = 0
-    if (s.y && typeof s.y === 'object' && s.y.expr) s.y = 0
+  // Final fallback: report errors (when requested) and force-resolve remaining deferred objects to 0
+  for (const [owner, key, shape] of fields) {
+    if (!isDeferredExpr(owner[key])) continue
+    const expr = owner[key].expr
+    const errorKey = `${shape.id || shape.type}:${key}:${expr}`
+    const reason = lastErrors.get(errorKey) || `Unresolved expression "${expr}"`
+    errors?.push({
+      line: shape.line ?? 0,
+      message: `Cannot resolve "${expr}" for ${shape.id || shape.type}: ${reason}`,
+    })
+    owner[key] = 0
   }
-}
-
-function resolveExpr(expr, shapeMap) {
-  // Match: shapeId.prop [+/- offset]
-  const m = expr.match(/^(\w+)\.(\w+)(?:\s*([+-])\s*([\d.]+))?$/)
-  if (!m) return NaN
-
-  const [, ref, prop, op, offsetStr] = m
-  const shape = shapeMap.get(ref)
-  if (!shape) return NaN
-
-  let val = 0
-  switch (prop) {
-    case 'x': val = shape.x || 0; break
-    case 'y': val = shape.y || 0; break
-    case 'right': val = (shape.x || 0) + (shape.width || 0); break
-    case 'left': val = shape.x || 0; break
-    case 'top': val = shape.y || 0; break
-    case 'bottom': val = (shape.y || 0) + (shape.height || 0); break
-    case 'centerX': val = (shape.x || 0) + (shape.width || 0) / 2; break
-    case 'centerY': val = (shape.y || 0) + (shape.height || 0) / 2; break
-    case 'width': val = shape.width || 0; break
-    case 'height': val = shape.height || 0; break
-    default: val = 0
-  }
-
-  const offset = offsetStr ? parseFloat(offsetStr) : 0
-  return op === '-' ? val - offset : val + offset
 }
 
 // ============================================================
@@ -358,7 +589,11 @@ export function renderLixScript(parsed) {
   }
 
   // Resolve relative references
-  resolveShapeRefs(shapeDefs)
+  const resolveErrors = []
+  resolveShapeRefs(shapeDefs, resolveErrors)
+  if (resolveErrors.length > 0) {
+    return { success: false, shapesCreated: 0, errors: resolveErrors }
+  }
 
   const svg = window.svg
   if (!svg) {
@@ -659,8 +894,10 @@ function createIcon(def, errors) {
   iconGroup.appendChild(bgRect)
 
   // Parse and insert SVG content
-  const tempSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
-  tempSvg.innerHTML = innerSVG
+  // LixScript and .lixsketch files are user-supplied: parse the icon SVG in
+  // an inert document and sanitize it instead of innerHTML on a live element.
+  const parsedSvg = parseSafeSvgChildren(innerSVG)
+  const tempSvg = parsedSvg ? document.importNode(parsedSvg, true) : document.createElementNS('http://www.w3.org/2000/svg', 'svg')
   while (tempSvg.firstChild) {
     const child = tempSvg.firstChild
     // Apply color to paths/circles/etc
@@ -1144,11 +1381,11 @@ export function previewLixScript(parsed) {
 
     switch (def.type) {
       case 'rect':
-        svgContent += `<rect x="${def.x || 0}" y="${def.y || 0}" width="${def.width || 160}" height="${def.height || 60}" stroke="${props.stroke || '#fff'}" stroke-width="${props.strokeWidth || 2}" fill="${props.fill || 'transparent'}" rx="4" />`
+        svgContent += `<rect x="${def.x || 0}" y="${def.y || 0}" width="${def.width || 160}" height="${def.height || 60}" stroke="${escapeXml(props.stroke || '#fff')}" stroke-width="${escapeXml(props.strokeWidth || 2)}" fill="${escapeXml(props.fill || 'transparent')}" rx="4" />`
         if (props.label) {
           const cx = (def.x || 0) + (def.width || 160) / 2
           const cy = (def.y || 0) + (def.height || 60) / 2
-          svgContent += `<text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central" fill="${props.labelColor || '#e0e0e0'}" font-size="${props.labelFontSize || 14}" font-family="sans-serif">${escapeXml(props.label)}</text>`
+          svgContent += `<text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central" fill="${escapeXml(props.labelColor || '#e0e0e0')}" font-size="${escapeXml(props.labelFontSize || 14)}" font-family="sans-serif">${escapeXml(props.label)}</text>`
         }
         break
 
@@ -1158,27 +1395,27 @@ export function previewLixScript(parsed) {
         const ry = (def.height || 80) / 2
         const cx = (def.x || 0) + rx
         const cy = (def.y || 0) + ry
-        svgContent += `<ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" stroke="${props.stroke || '#fff'}" stroke-width="${props.strokeWidth || 2}" fill="${props.fill || 'transparent'}" />`
+        svgContent += `<ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" stroke="${escapeXml(props.stroke || '#fff')}" stroke-width="${escapeXml(props.strokeWidth || 2)}" fill="${escapeXml(props.fill || 'transparent')}" />`
         if (props.label) {
-          svgContent += `<text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central" fill="${props.labelColor || '#e0e0e0'}" font-size="${props.labelFontSize || 14}" font-family="sans-serif">${escapeXml(props.label)}</text>`
+          svgContent += `<text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central" fill="${escapeXml(props.labelColor || '#e0e0e0')}" font-size="${escapeXml(props.labelFontSize || 14)}" font-family="sans-serif">${escapeXml(props.label)}</text>`
         }
         break
       }
 
       case 'text': {
         const content = props.content || props.text || 'Text'
-        svgContent += `<text x="${def.x || 0}" y="${def.y || 0}" fill="${props.color || props.fill || '#fff'}" font-size="${props.fontSize || 16}" font-family="sans-serif">${escapeXml(content)}</text>`
+        svgContent += `<text x="${def.x || 0}" y="${def.y || 0}" fill="${escapeXml(props.color || props.fill || '#fff')}" font-size="${escapeXml(props.fontSize || 16)}" font-family="sans-serif">${escapeXml(content)}</text>`
         break
       }
 
       case 'arrow': {
         const fromOrig = resolvePreviewPoint(def.from)
         const toOrig = resolvePreviewPoint(def.to)
-        const stroke = props.stroke || '#fff'
-        const sw = props.strokeWidth || 2
+        const stroke = escapeXml(props.stroke || '#fff')
+        const sw = escapeXml(props.strokeWidth || 2)
         const dash = props.style === 'dashed' ? ' stroke-dasharray="10,10"' : props.style === 'dotted' ? ' stroke-dasharray="2,8"' : ''
         const curve = props.curve || 'straight'
-        const markerId = `ah-${def.id}`
+        const markerId = escapeXml(`ah-${def.id}`)
         const headLen = 10 // arrowhead marker size
 
         // Pull back arrow endpoint so the tip lands at the shape edge, not inside it
@@ -1206,7 +1443,7 @@ export function previewLixScript(parsed) {
             // Label at the curve midpoint (t=0.5 on quadratic bezier)
             const lx = 0.25 * from.x + 0.5 * cpx + 0.25 * toOrig.x
             const ly = 0.25 * from.y + 0.5 * cpy + 0.25 * toOrig.y - 8
-            svgContent += `<text x="${lx}" y="${ly}" text-anchor="middle" fill="${props.labelColor || '#a0a0b0'}" font-size="11" font-family="sans-serif">${escapeXml(props.label)}</text>`
+            svgContent += `<text x="${lx}" y="${ly}" text-anchor="middle" fill="${escapeXml(props.labelColor || '#a0a0b0')}" font-size="11" font-family="sans-serif">${escapeXml(props.label)}</text>`
           }
         } else if (curve === 'elbow') {
           // Simple elbow: go vertical then horizontal (or vice versa)
@@ -1218,14 +1455,14 @@ export function previewLixScript(parsed) {
           if (props.label) {
             const lx = (from.x + toOrig.x) / 2
             const ly = midY - 8
-            svgContent += `<text x="${lx}" y="${ly}" text-anchor="middle" fill="${props.labelColor || '#a0a0b0'}" font-size="11" font-family="sans-serif">${escapeXml(props.label)}</text>`
+            svgContent += `<text x="${lx}" y="${ly}" text-anchor="middle" fill="${escapeXml(props.labelColor || '#a0a0b0')}" font-size="11" font-family="sans-serif">${escapeXml(props.label)}</text>`
           }
         } else {
           svgContent += `<line x1="${from.x}" y1="${from.y}" x2="${to.x}" y2="${to.y}" stroke="${stroke}" stroke-width="${sw}"${dash} marker-end="url(#${markerId})" />`
           if (props.label) {
             const lx = (from.x + toOrig.x) / 2
             const ly = (from.y + toOrig.y) / 2 - 10
-            svgContent += `<text x="${lx}" y="${ly}" text-anchor="middle" fill="${props.labelColor || '#a0a0b0'}" font-size="11" font-family="sans-serif">${escapeXml(props.label)}</text>`
+            svgContent += `<text x="${lx}" y="${ly}" text-anchor="middle" fill="${escapeXml(props.labelColor || '#a0a0b0')}" font-size="11" font-family="sans-serif">${escapeXml(props.label)}</text>`
           }
         }
         break
@@ -1235,13 +1472,13 @@ export function previewLixScript(parsed) {
         const from = resolvePreviewPoint(def.from)
         const to = resolvePreviewPoint(def.to)
         const dash = props.style === 'dashed' ? ' stroke-dasharray="10,10"' : props.style === 'dotted' ? ' stroke-dasharray="2,8"' : ''
-        svgContent += `<line x1="${from.x}" y1="${from.y}" x2="${to.x}" y2="${to.y}" stroke="${props.stroke || '#fff'}" stroke-width="${props.strokeWidth || 2}"${dash} />`
+        svgContent += `<line x1="${from.x}" y1="${from.y}" x2="${to.x}" y2="${to.y}" stroke="${escapeXml(props.stroke || '#fff')}" stroke-width="${escapeXml(props.strokeWidth || 2)}"${dash} />`
         break
       }
 
       case 'frame': {
         const frameName = props.name || def.id
-        svgContent += `<rect x="${def.x || 0}" y="${def.y || 0}" width="${def.width || 600}" height="${def.height || 400}" stroke="${props.stroke || '#555'}" stroke-width="1" fill="transparent" stroke-dasharray="8,4" rx="8" />`
+        svgContent += `<rect x="${def.x || 0}" y="${def.y || 0}" width="${def.width || 600}" height="${def.height || 400}" stroke="${escapeXml(props.stroke || '#555')}" stroke-width="1" fill="transparent" stroke-dasharray="8,4" rx="8" />`
         svgContent += `<text x="${(def.x || 0) + 10}" y="${(def.y || 0) - 8}" fill="#888" font-size="12" font-family="sans-serif">${escapeXml(frameName)}</text>`
         break
       }
@@ -1269,7 +1506,12 @@ function shortenEndpoint(from, to, amount) {
 }
 
 function escapeXml(str) {
-  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 }
 
 // ============================================================
@@ -1290,6 +1532,14 @@ function resolveStrokeStyle(style) {
 // WINDOW BRIDGE — expose to canvas engine
 // ============================================================
 
+export function executeLixScript(source) {
+  const parsed = parseLixScript(source)
+  if (parsed.errors.length > 0) {
+    return { success: false, errors: parsed.errors, shapesCreated: 0 }
+  }
+  return renderLixScript(parsed)
+}
+
 export function initLixScriptBridge() {
   window.__lixscriptParse = parseLixScript
   window.__lixscriptRender = renderLixScript
@@ -1297,11 +1547,5 @@ export function initLixScriptBridge() {
     const parsed = parseLixScript(source)
     return previewLixScript(parsed)
   }
-  window.__lixscriptExecute = (source) => {
-    const parsed = parseLixScript(source)
-    if (parsed.errors.length > 0) {
-      return { success: false, errors: parsed.errors, shapesCreated: 0 }
-    }
-    return renderLixScript(parsed)
-  }
+  window.__lixscriptExecute = executeLixScript
 }

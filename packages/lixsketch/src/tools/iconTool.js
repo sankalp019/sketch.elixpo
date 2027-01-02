@@ -1,6 +1,6 @@
 /* eslint-disable */
 // Icon tool event handlers - extracted from icons.js
-import { pushCreateAction, pushDeleteAction, pushTransformAction, pushFrameAttachmentAction } from '../core/UndoRedo.js';
+import { pushCreateAction, pushDeleteAction, pushTransformAction, pushFrameAttachmentAction, beginUndoBatch, endUndoBatch } from '../core/UndoRedo.js';
 import { isTypingTarget } from '../EngineShortcuts.js';
 import { updateAttachedArrows as updateArrowsForShape, cleanupAttachments } from './arrowTool.js';
 import { registerRotationAnchor } from '../core/ScreenSpaceControls.js';
@@ -409,13 +409,17 @@ function getInheritedAttr(element, attrName) {
             }
         }
 
+        // Placing inside a frame is one undo step. The create action goes first so
+        // that redo puts the icon on the canvas before clipping it to the frame.
+        const undoBatch = beginUndoBatch();
+        pushCreateAction(iconShape);
+
         const finalFrame = hoveredFrameIcon;
         if (finalFrame) {
             finalFrame.addShapeToFrame(iconShape);
             pushFrameAttachmentAction(finalFrame, iconShape, 'attach', null);
         }
-
-        pushCreateAction(iconShape);
+        endUndoBatch(undoBatch, 'draw-in-frame');
 
         // mousedown handles selection; click listener removed to avoid double-selection conflicts
 
@@ -1137,10 +1141,11 @@ function stopInteracting() {
 function deleteCurrentIcon() {
     if (selectedIcon) {
         let iconShape = null;
+        let idx = -1;
         if (typeof shapes !== 'undefined' && Array.isArray(shapes)) {
             iconShape = shapes.find(shape => shape.shapeName === 'icon' && shape.element === selectedIcon);
             if (iconShape) {
-                const idx = shapes.indexOf(iconShape);
+                idx = shapes.indexOf(iconShape);
                 if (idx !== -1) shapes.splice(idx, 1);
 
                 if (iconShape.group && iconShape.group.parentNode) {
@@ -1158,7 +1163,7 @@ function deleteCurrentIcon() {
         }
 
         if (iconShape) {
-            pushDeleteAction(iconShape);
+            pushDeleteAction(iconShape, { shapeIndex: idx });
         }
 
         removeSelection();

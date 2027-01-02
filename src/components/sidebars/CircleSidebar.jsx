@@ -26,8 +26,7 @@ function ColorGrid({ colors, selected, onSelect, label = 'Colour' }) {
             key={c}
             onClick={() =
             type="button"
-            aria-label={`${label} ${c === 'transparent' ? 'transparent' : c}`}
-            aria-pressed={selected === c}> onSelect(c)}
+          > onSelect(c)}
             className={`w-7 h-7 rounded-md border-[1.5px] transition-all duration-100 ${
               selected === c ? 'border-accent-blue scale-110' : 'border-border-light hover:border-text-dim'
             }`}
@@ -97,9 +96,10 @@ export default function CircleSidebar() {
         <div className="flex items-center gap-1">
           {[1, 2, 4, 7].map((w) => (
             <button key={w} onClick={() =
-              type="button"
-              aria-label={`Stroke width ${w}px`}
-              aria-pressed={thickness === w}> updateThickness(w)}
+            type="button"
+            aria-label={`Stroke width ${w}px`}
+            aria-pressed={thickness === w}
+          > updateThickness(w)}
               className={`w-9 h-8 flex items-center justify-center rounded-lg transition-all duration-100 ${thickness === w ? 'bg-accent/15 text-accent' : 'text-text-muted hover:bg-surface-hover'}`}
             >
               <div aria-hidden="true" className="w-5 rounded-full bg-current" style={{ height: Math.max(1, w) }} />
@@ -115,9 +115,10 @@ export default function CircleSidebar() {
         <div className="flex items-center gap-1">
           {[{ v: 'solid', d: '' }, { v: 'dashed', d: '6 4' }, { v: 'dotted', d: '2 3' }].map((s) => (
             <button key={s.v} onClick={() =
-              type="button"
-              aria-label={`Stroke style ${s.v}`}
-              aria-pressed={lineStyle === s.v}> updateStyle(s.v)}
+            type="button"
+            aria-label={`Stroke style ${s.v}`}
+            aria-pressed={lineStyle === s.v}
+          > updateStyle(s.v)}
               className={`w-11 h-8 flex items-center justify-center rounded-lg transition-all duration-100 ${lineStyle === s.v ? 'bg-accent/15' : 'hover:bg-surface-hover'}`}
             >
               <svg aria-hidden="true" width="28" height="4" viewBox="0 0 28 4"><line x1="0" y1="2" x2="28" y2="2" stroke="currentColor" strokeWidth="2" strokeDasharray={s.d} strokeLinecap="round" /></svg>
@@ -133,9 +134,10 @@ export default function CircleSidebar() {
         <div className="flex flex-col gap-0.5">
           {FILLS.map((f) => (
             <button key={f.value} onClick={() =
-              type="button"
-              aria-label={`Fill style ${t(f.label)}`}
-              aria-pressed={fillStyle === f.value}> updateFill(f.value)}
+            type="button"
+            aria-label={`Fill style ${t(f.label)}`}
+            aria-pressed={fillStyle === f.value}
+          > updateFill(f.value)}
               className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs transition-all duration-100 ${fillStyle === f.value ? 'bg-accent text-white' : 'text-text-secondary hover:bg-surface-hover'}`}
             >
               <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-current" />

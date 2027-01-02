@@ -26,8 +26,7 @@ function ColorGrid({ colors, selected, onSelect, label = 'Colour' }) {
             key={c}
             onClick={() =
             type="button"
-            aria-label={`${label} ${c === 'transparent' ? 'transparent' : c}`}
-            aria-pressed={selected === c}> onSelect(c)}
+          > onSelect(c)}
             className={`w-7 h-7 rounded-md border-[1.5px] transition-all duration-100 ${
               selected === c ? 'border-accent scale-110' : 'border-white/[0.08] hover:border-white/20'
             }`}
@@ -109,9 +108,10 @@ export default function RectangleSidebar() {
             <button
               key={w}
               onClick={() =
-              type="button"
-              aria-label={`Stroke width ${w}px`}
-              aria-pressed={thickness === w}> updateThickness(w)}
+            type="button"
+            aria-label={`Stroke width ${w}px`}
+            aria-pressed={thickness === w}
+          > updateThickness(w)}
               className={`w-9 h-8 flex items-center justify-center rounded-lg transition-all duration-100 ${
                 thickness === w ? 'bg-accent/15 text-accent' : 'text-text-muted hover:bg-white/[0.06]'
               }`}
@@ -136,9 +136,10 @@ export default function RectangleSidebar() {
             <button
               key={s.v}
               onClick={() =
-              type="button"
-              aria-label={`Stroke style ${s.v}`}
-              aria-pressed={lineStyle === s.v}> updateStyle(s.v)}
+            type="button"
+            aria-label={`Stroke style ${s.v}`}
+            aria-pressed={lineStyle === s.v}
+          > updateStyle(s.v)}
               className={`w-11 h-8 flex items-center justify-center rounded-lg transition-all duration-100 ${
                 lineStyle === s.v ? 'bg-accent/15' : 'hover:bg-white/[0.06]'
               }`}
@@ -161,9 +162,10 @@ export default function RectangleSidebar() {
             <button
               key={f.value}
               onClick={() =
-              type="button"
-              aria-label={`Fill style ${t(f.label)}`}
-              aria-pressed={fillStyle === f.value}> updateFill(f.value)}
+            type="button"
+            aria-label={`Fill style ${t(f.label)}`}
+            aria-pressed={fillStyle === f.value}
+          > updateFill(f.value)}
               className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs transition-all duration-100 ${
                 fillStyle === f.value ? 'bg-accent text-white' : 'text-text-secondary hover:bg-white/[0.06]'
               }`}
